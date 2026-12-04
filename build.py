@@ -30,7 +30,8 @@ published hash; .github/workflows/verify.yml does exactly that on GitHub.
 What the exe embeds: the Python runtime and the libraries the client imports,
 the client's modules from this folder (ntw3ladder.py and everything it
 imports, plus the hidden imports listed in main()), gamefiles/button_rematch.luac
-(the results hook) as a data file, the redcoatz.ico icon, and a Windows
+(the results hook) and gamefiles/mp_battle3.main_panel.luac (the army hook)
+as data files, the redcoatz.ico icon, and a Windows
 version resource carrying VERSION. Nothing else from the repository goes in.
 
 Onefile and unsigned, like the NTW3 launcher itself, which is a PyInstaller
@@ -294,7 +295,12 @@ def main():
         # The results hook travels as a data file beside the modules, so
         # postbattle_hook.SOURCE resolves under sys._MEIPASS in the exe.
         # truststore is imported behind a try/except and has to be named.
+        # The install list, for the look at every start (ntw3setup.BUNDLED).
+        "--add-data", os.path.join(HERE, "install_manifest.json") + os.pathsep + ".",
         "--add-data", os.path.join(HERE, "gamefiles", "button_rematch.luac")
+        + os.pathsep + "gamefiles",
+        # The army hook, the same way (armyhook.SOURCE).
+        "--add-data", os.path.join(HERE, "gamefiles", "mp_battle3.main_panel.luac")
         + os.pathsep + "gamefiles",
         "--hidden-import", "postbattle_hook",
         "--hidden-import", "truststore",
@@ -312,8 +318,11 @@ def main():
         "--hidden-import", "roster",
         "--hidden-import", "lobby",
         "--hidden-import", "peers",
+        "--hidden-import", "gamestats",
         "--hidden-import", "setup_screen",
         "--hidden-import", "ntw3setup",
+        "--hidden-import", "armies",
+        "--hidden-import", "armyhook",
         # The rest are imported lazily, inside functions, so PyInstaller's
         # static analysis never sees them; left out, the feature silently does
         # nothing in the frozen exe while working from source.

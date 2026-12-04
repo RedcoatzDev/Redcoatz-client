@@ -42,8 +42,11 @@ import steamauth  # noqa: E402
 #: that the lobby's seat list and browser entries are sent as read from the
 #: game's memory, for the server to interpret (0.8.4); 8 moved updates to
 #: GitHub releases only, with a question before each one; 9 added the NTW3
-#: installer and that battle reports say who left.
-TERMS_TEXT = "9"
+#: installer and that battle reports say who left; 10 added the Armies menu
+#: with its lobby script and saved armies, and that battle reports carry the
+#: game's clock and memory, and took out the sentences about what the program
+#: never does: the terms say what it does.
+TERMS_TEXT = "10"
 
 #: What is stored and sent. Includes the client version, so a new build asks
 #: again; see the module docstring.
@@ -74,10 +77,9 @@ WHAT THIS PROGRAM DOES
   * It reads the running game's memory to follow what is
     happening: which lobby you are in, when a battle starts, and
     how that battle ends. It writes to the game's memory in one
-    place only: while the game runs, it adds a missing check to
-    the game's artillery targeting, which stops large battles
-    crashing. It changes nothing else about how the game plays,
-    and the game's own program file is never modified.
+    place: while the game runs, it adds a missing check to the
+    game's artillery targeting, which stops large battles
+    crashing.
   * It can repair two known crash bugs by editing files inside
     your Napoleon: Total War installation: a unit pack and the
     sound library mss32.dll. These repairs are required: Redcoatz
@@ -93,17 +95,27 @@ WHAT THIS PROGRAM DOES
     github.com/RedcoatzDev/Redcoatz-client, from a release whose
     program GitHub itself built from the source published there.
     The client checks the download against GitHub's checksum,
-    replaces itself with it in the same folder, and restarts. It
-    never updates on its own, and saying no changes nothing.
+    replaces itself with it in the same folder, and restarts.
   * It can install NTW3 for you, from "Install or repair NTW3" in
     its menu, or offered at start when no NTW3 is found. It shows
-    what is missing and does nothing until you click Install and
+    what is missing, and when you click Install it asks you to
     agree to a list of every file, its size and where it comes
     from. It then downloads the official NTW3 installers (9.4,
     9.5, 9.6 and the 9.6.1 tool) from the Redcoatz file store,
     checks each against the checksum published in the public
     GitHub repository, and runs them on your Napoleon: Total War
     folder. You can always install those files yourself instead.
+  * It adds an Armies menu to the lobby. For that it places a
+    script of its own in your Napoleon: Total War data folder,
+    beside a copy of NTW3's lobby script taken from your own
+    files. The script runs NTW3's lobby as it is, and lets the
+    Redcoatz panel read the army in your lobby and fill it from a
+    list of units: a ready-made army or one you saved. Units are
+    added one at a time the way a click adds them, so the lobby's
+    own limits apply, and the units added are those the lobby is
+    offering you. Removing the two files puts everything back as
+    it was; starting Redcoatz with --no-army-hook does that for
+    you.
   * If a battle desynchronises, the game itself writes a log naming
     who lost sync. The client sends that log, so the ladder has a
     record of battles that collapsed. The game writes this file
@@ -122,7 +134,14 @@ WHAT IS SENT TO THE SERVER
     screen appeared, whether the host left, whether you were
     dropped, and whether the game closed on its own. These name
     the other players who were in that battle, and say which of
-    them left before it was over.
+    them left before it was over. Each report also says when the
+    fighting began, how far the game's own battle clock has run
+    and how much memory the game is using.
+  * Armies you save from the Armies menu or on redcoatz.com: the
+    army list, its units and the name you give it, kept with your
+    Steam ID so they can be shown back to you. An army you mark
+    as shared is shown to other players with your ladder name.
+    You can delete your armies on redcoatz.com.
   * The version of this client, sent with every request.
   * Each time the client starts: which of the crash repairs
     described above are in place on your install.
@@ -130,8 +149,7 @@ WHAT IS SENT TO THE SERVER
     browser's entries, copied as they sit in the game's memory (a
     few kilobytes), so the server can work out who sits where and
     which map was chosen. They carry the names and Steam IDs of the
-    players in the lobby and of the hosts on the browser list, and
-    nothing of yours beyond that.
+    players in the lobby and of the hosts on the browser list.
   * The network address your connection comes from. It is stored
     with your agreement to these terms, as described in clause 7,
     and with any desync log you send.

@@ -71,7 +71,8 @@ import steamauth  # noqa: E402
 try:
     from lobby_memory import (read_roster_state, save_button_showing,
                               scan_battle_signals, count_lobby_widget,
-                              in_lobby, in_battle, map_from_status,
+                              in_lobby, in_battle, in_deployment,
+                              map_from_status,
                               status_text,
                               read_map_widget, forget_map_widget,
                               find_roster_array,
@@ -155,6 +156,9 @@ except Exception:                      # pragma: no cover - platform fallback
     def in_battle(pid, base=None):
         return None
 
+    def in_deployment(pid, base=None):
+        return None
+
     def map_from_status(text):
         return ""
 
@@ -194,6 +198,10 @@ try:
     import setup_screen
 except Exception:                      # pragma: no cover
     setup_screen = None
+try:
+    import armies
+except Exception:                      # pragma: no cover
+    armies = None
 
 # Colours sampled from the game's own lobby panels, so this reads as part of
 # the game rather than a foreign app on top of it.
@@ -259,6 +267,11 @@ DEFAULT_SERVER = _default_server()
 
 #: Marks the title-bar button drawn as a figure rather than a font glyph.
 USER = "user"
+#: The same for the saved-armies button: a pennant.
+ARMY = "army"
+#: How many saved armies the menu lists under the ready-made builds; the
+#: rest are on the site. Four of each and the menu still fits the panel.
+ARMY_ROWS = 4
 
 #: Whether to print the battle-scan trace. Same test as _default_server: a
 #: source run is a developer's. A packaged exe prints none of it.
@@ -492,12 +505,13 @@ def _covered(win):
     return False
 
 
-def _no_activate(win):
-    """Set WS_EX_NOACTIVATE on one of our own windows.
+def _no_activate(win, on=True):
+    """Set WS_EX_NOACTIVATE on one of our own windows, or clear it again (on=False).
 
     Clicks still reach buttons and the drag handle, but the window never
     becomes the active one, so clicking it cannot pull a fullscreen game out
-    of fullscreen. Keyboard focus goes with it, which neither window needs.
+    of fullscreen. Keyboard focus goes with it, which the panel needs only
+    while a name is being typed (see _take_keyboard).
     """
     if sys.platform != "win32":
         return
@@ -512,9 +526,44 @@ def _no_activate(win):
         hwnd = u32.GetParent(win.winfo_id()) or win.winfo_id()
         GWL_EXSTYLE, WS_EX_NOACTIVATE = -20, 0x08000000
         ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        u32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
+        u32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                           ex | WS_EX_NOACTIVATE if on else ex & ~WS_EX_NOACTIVATE)
     except Exception:                   # noqa: BLE001 - cosmetic, never fatal
         pass
+
+
+def _take_keyboard(win, widget):
+    """Give `widget` in our window the keyboard. Returns the window that had it, to hand back.
+
+    The one time the panel does this is while a name is typed into it.
+    """
+    prev = None
+    if sys.platform == "win32":
+        try:
+            u32 = ctypes.windll.user32
+            u32.GetForegroundWindow.restype = ctypes.c_void_p
+            prev = u32.GetForegroundWindow()
+        except Exception:               # noqa: BLE001
+            prev = None
+    _no_activate(win, False)
+    try:
+        win.focus_force()
+        widget.focus_set()
+    except tk.TclError:
+        pass
+    return prev
+
+
+def _give_keyboard(win, prev):
+    """Undo _take_keyboard: the panel stops taking the keyboard and `prev` (the game) has it again."""
+    _no_activate(win, True)
+    if prev and sys.platform == "win32":
+        try:
+            u32 = ctypes.windll.user32
+            u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            u32.SetForegroundWindow(prev)
+        except Exception:               # noqa: BLE001
+            pass
 
 
 # How long a cached battlefield picture is trusted, in seconds. Matches the
@@ -1207,6 +1256,7 @@ class Poller(threading.Thread):
                 self._report_end("in_progress")
             self._peer_scan(pid)
             self._peer_check(pid)
+            self._deployment_check(pid)
             try:
                 started = time.monotonic()
                 # Whether this pass thinks the battle is finishing. Gates the
@@ -1923,6 +1973,13 @@ class Poller(threading.Thread):
         self._status_seen_last = None
         self._lobby_reported = False
         self._last_beat = None
+        # Deployment: whether its panel has been seen this battle, how many
+        # readings in a row it has then been missing, and when the fighting
+        # was taken to have begun (time.monotonic(), or None). See
+        # _deployment_check.
+        self._deploy_seen = False
+        self._deploy_missing = 0
+        self._fight_began = None
         try:
             body = json.dumps(snap).encode("utf-8")
             req = urllib.request.Request(
@@ -1958,6 +2015,40 @@ class Poller(threading.Thread):
               "regions=%d fresh=%d pass=%dms gap=%.2fs%s"
               % (now - began, counts[0], counts[1], counts[2], len(tally),
                  fresh, took * 1000, gap, "  SLOW" if slow else ""))
+
+    def _deployment_check(self, pid):
+        """Note the moment deployment ends and the fighting begins.
+
+        The game puts the battle's widgets up at the start of deployment, so
+        "battle started" is really "deployment started". The fighting begins
+        when the deployment panel leaves the screen while the battle's own
+        widgets stay. Two readings in a row without the panel are needed, so
+        one bad reading does not end deployment early. Nothing is sent from
+        here: every report from then on says how long ago it was (fight_ago
+        in _report_end), so a lost report does not lose it.
+
+        Never noted when this client did not see the panel at all, such as
+        one started after deployment was over: no guess is made.
+        """
+        if not self._battle or getattr(self, "_fight_began", None) is not None:
+            return
+        try:
+            placing = in_deployment(pid)
+            if placing is None:
+                return
+            if placing:
+                self._deploy_seen = True
+                self._deploy_missing = 0
+                return
+            if not getattr(self, "_deploy_seen", False):
+                return
+            self._deploy_missing = getattr(self, "_deploy_missing", 0) + 1
+            if self._deploy_missing >= 2 and in_battle(pid):
+                # Counted from the first reading without the panel.
+                self._fight_began = time.monotonic() - RESULTS_POLL_SECONDS
+                print("deployment over: fighting began")
+        except Exception as e:                   # noqa: BLE001 - never fatal
+            print(f"deployment check skipped: {e!r}")
 
     def _report_end(self, kind):
         """POST /v1/gameStart with a kind: how a battle ended, or that it is still running.
@@ -2001,6 +2092,18 @@ class Poller(threading.Thread):
             body["left"] = [{"steam_id": str(sid), "name": names.get(sid, ""),
                              "ago": round(now - at, 1)}
                             for sid, at in sorted(gone.items(), key=lambda kv: kv[1])]
+        # How long ago the fighting began, once deployment has been seen to
+        # end. See _deployment_check.
+        if getattr(self, "_fight_began", None) is not None:
+            body["fight_ago"] = round(time.monotonic() - self._fight_began, 1)
+        # How far the game's own clock has run and how much memory it holds
+        # (gamestats.py), so the server can tell how fast the battle ran.
+        # Either is left out when it cannot be read.
+        try:
+            import gamestats
+            body.update(gamestats.read(game_pid()))
+        except Exception:                        # noqa: BLE001 - never fatal
+            pass
         try:
             req = urllib.request.Request(
                 f"{self.server}/v1/gameStart",
@@ -2287,6 +2390,16 @@ class Overlay:
         # A sign-in waiting on the browser: (url to reopen, cancel event), or
         # None. Drawn by _draw_locked.
         self._signin = None
+        # The saved-armies menu (armies.py). The button is there only when the
+        # army hook is in the game folder; nothing here installs it. `lobby`
+        # is the hook's last answer, None when no lobby answered.
+        self._armies_open = False
+        # The name being typed for "Save the army in the lobby", or None:
+        # {"var", "entry", "default", "prev"}. See _name_open.
+        self._naming = None
+        self._armies_hook = bool(armies) and armies.hook_installed()
+        self._armies = {"busy": "", "note": "", "lobby": None, "mine": [],
+                        "public": [], "label": "", "builds": []}
 
         self.draw()
         if demo:
@@ -2352,9 +2465,11 @@ class Overlay:
             # handled says so, and any other click closes it.
             if self._menu_consumed:
                 self._menu_consumed = False
-            elif self._menu_open:
+            elif self._menu_open or self._armies_open:
                 self._menu_open = False
+                self._armies_open = False
                 self._menu_confirm = False
+                self._name_close()
                 self.draw()
 
         def drag(e):
@@ -3228,10 +3343,16 @@ class Overlay:
     def draw(self):
         """Redraw the whole canvas."""
         self._draw_panel()
+        # A name field with no menu to sit in (the panel folded away, the
+        # menu closed) is dropped, and the keyboard goes back to the game.
+        if self._naming and (self.collapsed or not self._armies_open):
+            self._name_close()
         # The menu last, over everything, whichever early return _draw_panel
         # took.
         if self._menu_open and not self.collapsed:
             self._draw_menu(self.canvas, self.w, int(30 * self.s), self.s)
+        elif self._armies_open and not self.collapsed:
+            self._draw_armies_menu(self.canvas, self.w, int(30 * self.s), self.s)
 
     def _draw_panel(self):
         """Draw the frame, title bar, roster, map line and status line."""
@@ -3285,6 +3406,10 @@ class Overlay:
         # where the Steam connection is made and broken.
         buttons.append((USER, self._toggle_menu, TITLE))
 
+        # Saved armies, beside it: fills the lobby's army from a saved list.
+        if self._armies_hook:
+            buttons.append((ARMY, self._toggle_armies, TITLE))
+
         for i, (glyph, action, hot) in enumerate(buttons):
             bx = cx - i * int(19 * s)
             rest = TITLE if glyph == "–" else DIM
@@ -3297,6 +3422,8 @@ class Overlay:
                 marks = self._draw_user_icon(
                     c, bx, cy, r, rest, tag,
                     filled=bool(steamauth.load().get("key")))
+            elif glyph == ARMY:
+                marks = self._draw_army_icon(c, bx, cy, r, rest, tag)
             else:
                 marks = [c.create_text(bx, cy, text=glyph, fill=rest,
                                        font=self.f_small, tags=tag)]
@@ -3600,6 +3727,8 @@ class Overlay:
         """Open or close the account menu."""
         self._menu_consumed = True
         self._menu_open = not self._menu_open
+        self._armies_open = False
+        self._name_close()
         self._menu_confirm = False
         self.draw()
 
@@ -3672,10 +3801,19 @@ class Overlay:
         # The player's name if known for this key, the Steam ID otherwise.
         who = (doc.get("name") or doc.get("steam_id")) if doc.get("key") else ""
         head = f"Steam: connected as {who}" if who else "Steam: not connected"
+        self._draw_rows(c, w, hdr, s, head, items)
+
+    def _draw_rows(self, c, w, hdr, s, head, items, row=21):
+        """A drop-down under the title bar: a heading, then (label, action or None, colour) rows.
+
+        A label that is a widget and not text is placed in its row as it is:
+        the name field of the armies menu.
+        """
         f = self.f_small
-        row_h = int(21 * s)
+        row_h = int(row * s)
         pad = int(10 * s)
-        width = max(f.measure(t) for t, _a, _c in items + [(head, None, None)]) + 2 * pad
+        width = max(f.measure(t) if isinstance(t, str) else int(250 * s)
+                    for t, _a, _c in items + [(head, None, None)]) + 2 * pad
         right = w - int(6 * s)
         left = right - width
         top = hdr + int(2 * s)
@@ -3687,6 +3825,11 @@ class Overlay:
         y += row_h
         c.create_line(left + pad, y - row_h // 2, right - pad, y - row_h // 2, fill=HOST_RING)
         for label, action, col in items:
+            if not isinstance(label, str):
+                c.create_window(left + pad, y, anchor="w", window=label,
+                                width=right - left - 2 * pad, height=row_h - 2)
+                y += row_h
+                continue
             item = c.create_text(left + pad, y, anchor="w", text=label, fill=col, font=f)
             if action is not None:
                 band = c.create_rectangle(left + 1, y - row_h // 2, right - 1,
@@ -3699,6 +3842,229 @@ class Overlay:
                     c.tag_bind(it, "<Leave>", lambda e, t=item, b=band, k=col:
                                (c.itemconfig(t, fill=k), c.itemconfig(b, fill=BODY)))
             y += row_h
+
+    # ---- the saved-armies menu ----------------------------------------------
+
+    def _draw_army_icon(self, c, x, y, r, colour, tag):
+        """A pennant on its staff inside a button of radius r. Returns the canvas items."""
+        k = r / 10.0
+        return [
+            c.create_line(x - 3.5 * k, y - 6.5 * k, x - 3.5 * k, y + 6.5 * k,
+                          fill=colour, width=max(1, round(1.3 * k)), tags=tag),
+            c.create_polygon(x - 3.5 * k, y - 6.5 * k, x + 5.5 * k, y - 3.2 * k,
+                             x - 3.5 * k, y + 0.2 * k, fill=colour, outline="", tags=tag),
+        ]
+
+    def _toggle_armies(self):
+        """Open or close the saved-armies menu; opening asks the lobby what is selected."""
+        self._menu_consumed = True
+        self._armies_open = not self._armies_open
+        self._menu_open = False
+        self._name_close()
+        if self._armies_open:
+            self._armies["note"] = ""
+            self._armies_work("Asking the lobby…", lambda: None)
+        self.draw()
+
+    def _armies_work(self, busy, job):
+        """Run `job` off the UI thread, then ask the lobby and the server again and redraw.
+
+        `job` returns a note for the menu's last row, or None. One at a time:
+        a click while one runs is ignored.
+        """
+        st = self._armies
+        if st["busy"]:
+            return
+        st["busy"] = busy
+        self.draw()
+
+        def go():
+            note = None
+            try:
+                note = job()
+            except Exception as e:           # noqa: BLE001 - never takes the panel down
+                note = str(e) or "That did not work"
+                print(f"armies: {e!r}")
+            lobby, builds = None, []
+            lists = {"mine": [], "public": [], "defaults": [], "label": ""}
+            try:
+                lobby = armies.ask("state")
+                if lobby and lobby["faction"]:
+                    try:
+                        lists = armies.fetch(self.server, lobby["faction"])
+                    finally:
+                        # Five ready-made armies: the faction's defaults from
+                        # real battles, fitted to the cards on offer right
+                        # now, then made-up ones. Without the server, the
+                        # made-up ones alone.
+                        builds = armies.prebuilt(lists["defaults"], lobby["offers"],
+                                                 lobby["faction"], lobby["funds"], lobby["limit"])
+            except Exception as e:           # noqa: BLE001
+                print(f"armies: {e!r}")
+                note = note or "The server did not answer"
+            st.update(lists, lobby=lobby, builds=builds, busy="")
+            if note is not None:
+                st["note"] = note
+            self.root.after(0, self.draw)
+        threading.Thread(target=go, daemon=True).start()
+
+    def _army_load(self, army):
+        """Fill the lobby's army from a saved one: the hook adds each unit as a click would."""
+        units = [str(k) for k in army.get("units") or []]
+        name = str(army.get("name") or "army")
+
+        def job():
+            return armies.summary(armies.ask("load", units), len(units))
+        self._armies_work(f"Loading {name[:24]}…", job)
+
+    def _army_save(self):
+        """Save the army now in the lobby under a name the player types, in this menu.
+
+        The field comes filled with a name made from the faction and the
+        time, so Enter (or a click on Save) alone is enough. The army is kept
+        on the server, where the site lists it and can rename or delete it.
+        """
+        lobby = self._armies.get("lobby") or {}
+        label = (self._armies.get("label") or lobby.get("faction") or "Army")[:26].strip()
+        self._name_open(f"{label} {time.strftime('%d %b %H:%M')}")
+
+    def _name_open(self, default):
+        """Put a name field in the armies menu and give it the keyboard.
+
+        No window of its own: the field is a row of the menu. While it is
+        there the panel holds the keyboard, the one time it does, because a
+        name has to be typed; _name_close hands it back to the game.
+        """
+        self._name_close()
+        var = tk.StringVar(value=default)
+        entry = tk.Entry(self.canvas, textvariable=var, bg=ROW_B, fg=TEXT,
+                         insertbackground=TEXT, relief="flat", font=self.f_small,
+                         highlightthickness=1, highlightbackground=GOLD, highlightcolor=LINK)
+
+        def key(keep):
+            self._name_done(keep)
+            # Not on to the window's own Escape, which closes the panel.
+            return "break"
+
+        entry.bind("<Return>", lambda e: key(True))
+        entry.bind("<KP_Enter>", lambda e: key(True))
+        entry.bind("<Escape>", lambda e: key(False))
+        entry.select_range(0, "end")
+        entry.icursor("end")
+        self._naming = {"var": var, "entry": entry, "default": default, "prev": None}
+        self._naming["prev"] = _take_keyboard(self.root, entry)
+        self.draw()
+
+    def _name_done(self, keep):
+        """Enter or Save (keep) saves under the typed name; Esc or Cancel drops it."""
+        n = self._naming
+        if not n:
+            return
+        # Spaces single, at most what the server keeps; empty falls back.
+        name = " ".join(n["var"].get().split())[:40].strip() or n["default"]
+        self._name_close()
+        if keep:
+            self._army_save_as(name)
+        else:
+            self.draw()
+
+    def _name_close(self):
+        """Take the name field away, if there is one, and give the keyboard back."""
+        n, self._naming = self._naming, None
+        if not n:
+            return
+        try:
+            n["entry"].destroy()
+        except tk.TclError:
+            pass
+        _give_keyboard(self.root, n["prev"])
+
+    def _army_save_as(self, name):
+        """Save the lobby's army as `name`; the same name for the faction replaces."""
+        def job():
+            doc = armies.ask("state")
+            if not doc or not doc["army"]:
+                return "There is no army in the lobby to save"
+            if not steamauth.headers():
+                return "Sign in through Steam to save armies"
+            armies.save(self.server, name, doc["faction"],
+                        [u["key"] for u in doc["army"]], doc["spent"])
+            return f"Saved as {name}"
+        self._armies_work("Saving…", job)
+
+    def _army_site(self):
+        """Open the site's army builder: the server this client talks to, in the browser.
+
+        The browser opens behind a full-screen game, so the menu says it did.
+        """
+        webbrowser.open(self.server + "/#armies")
+        self._armies["note"] = "Opened in your browser (Alt+Tab)"
+        self.draw()
+
+    def _armies_rows(self):
+        """(heading, [(label, action or None, colour)]) for the saved-armies menu.
+
+        Ready-made builds first, made from what the lobby offers now so each
+        loads whole; then the saved armies, with how much of each is on offer.
+        """
+        st = self._armies
+        if self._naming:
+            return "Name this army", [
+                (self._naming["entry"], None, None),
+                ("Save   (Enter)", lambda: self._name_done(True), TEXT),
+                ("Cancel   (Esc)", lambda: self._name_done(False), TEXT)]
+        if st["busy"]:
+            return "Armies", [(st["busy"], None, DIM)]
+        lobby = st["lobby"]
+        if lobby is None:
+            return "Armies", [("Open a multiplayer lobby first", None, DIM),
+                              ("Build armies on the website", self._army_site, TEXT)]
+        rows = []
+        blocked = lobby.get("blocked") or ""
+        if blocked:
+            rows.append((f"Cannot load now: {blocked}", None, LOSS))
+        else:
+            for b in st.get("builds") or []:
+                # No price on a corps list: the lobby's discount decides it.
+                gold = "" if b.get("gold") is None else f"{b['gold']:,} gold   "
+                rows.append((f"{b['name']}   {gold}{len(b['units'])} units",
+                             lambda b=b: self._army_load(b), TEXT))
+        shown = 0
+        for group, mine in ((st["mine"], True), (st["public"], False)):
+            for a in group:
+                if shown >= ARMY_ROWS:
+                    break
+                units = a.get("units") or []
+                n, gold = armies.on_offer(units, lobby["offers"])
+                name = str(a.get("name") or "")
+                if len(name) > 22:
+                    name = name[:21] + "…"
+                if not mine and a.get("owner"):
+                    name += " (" + str(a["owner"])[:12] + ")"
+                label = f"{name}   {gold:,} gold   {n}/{len(units)}"
+                usable = n > 0 and not blocked
+                rows.append((label, (lambda a=a: self._army_load(a)) if usable else None,
+                             TEXT if usable else DIM))
+                shown += 1
+        more = len(st["mine"]) + len(st["public"]) - shown
+        if not rows:
+            rows.append(("Nothing to load for this faction yet", None, DIM))
+        if lobby["army"]:
+            rows.append(("Save the army in the lobby", self._army_save, TEXT))
+        rows.append(("Build armies on the website" + (f" ({more} more there)" if more > 0 else ""),
+                     self._army_site, TEXT))
+        if st["note"]:
+            # Kept to the panel's width: a server's refusal can run long.
+            note = st["note"] if len(st["note"]) <= 58 else st["note"][:57] + "…"
+            rows.append((note, None, WIN))
+        return st["label"] or lobby["faction"] or "Armies", rows
+
+    def _draw_armies_menu(self, c, w, hdr, s):
+        """The saved-armies menu, on the canvas like the account menu."""
+        head, rows = self._armies_rows()
+        # Tighter rows than the account menu: five builds, four saved armies
+        # and the three lines under them have to fit the panel.
+        self._draw_rows(c, w, hdr, s, head, rows, row=19)
 
     def _menu_click(self, action):
         """Run a menu item's action and mark the click as handled."""

@@ -258,12 +258,18 @@ def main():
                     help="full path to the NTW3 launcher, if it is not found")
     ap.add_argument("--no-fix23e", action="store_true",
                     help="do not offer to repair the 23e bug in variants94b.pack")
+    ap.add_argument("--no-file-check", action="store_true",
+                    help="do not compare the NTW3 files' sizes with the "
+                         "install list at start-up")
     ap.add_argument("--no-ntw3-check", action="store_true",
                     help="do not ask a player on the 9.6 packs to install "
                          "NTW3 9.6.1")
     ap.add_argument("--no-results-hook", action="store_true",
                     help="do not install the script that hands the client the "
                          "game's own battle results and saves every replay")
+    ap.add_argument("--no-army-hook", action="store_true",
+                    help="do not install the lobby script behind the Armies "
+                         "menu, and take it out if it is there")
     ap.add_argument("--no-fixmiles", action="store_true",
                     help="do not offer to repair the sound crash in mss32.dll")
     ap.add_argument("--no-fixbuffer", action="store_true",
@@ -547,10 +553,10 @@ def main():
 
         # NTW3 9.6.1 repairs the texture crashes in the packs themselves, and
         # the ladder wants everyone on it. A player still on the 9.6 packs
-        # (fix23e "stock" or "fixed") is sent to the download; whether they
-        # may carry on without it is the server's call. See ntw3check.py.
-        # Before the repairs below: a player who goes to install it has no
-        # use for the 23e repair, and one who declines still owes it.
+        # (fix23e "stock" or "fixed") is asked, and Yes installs it here.
+        # It is required: without it Redcoatz does not carry on. See
+        # ntw3check.py. Before the repairs below: a player who installs it
+        # has no use for the 23e repair, and one who declines still owes it.
         if not args.no_fix23e and not args.no_ntw3_check:
             try:
                 import ntw3check
@@ -560,22 +566,50 @@ def main():
                          f"url={d['url'] or '(none)'}")
                     choice = ntw3check.prompt(d, parent=root, log=step)
                     step(f"ntw3 check: player chose {choice}")
-                    if choice != ntw3check.LATER:
-                        from tkinter import messagebox
-                        if choice == ntw3check.GET:
+                    from tkinter import messagebox
+                    if choice == ntw3check.GET:
+                        # The tool rewrites packs the game holds open.
+                        try:
+                            from lobby_memory import find_game
+                        except Exception:      # noqa: BLE001
+                            find_game = None
+                        go = True
+                        while find_game is not None and find_game()[0]:
+                            step("ntw3 check: Napoleon is running; asking to close it")
+                            if not messagebox.askretrycancel(
+                                    "NTW3 Ladder",
+                                    "Close Napoleon so Redcoatz can install "
+                                    "NTW3 %s.\n\n"
+                                    "The game keeps its packs open while it "
+                                    "runs. Close the game, then choose Retry. "
+                                    "Cancel skips the install."
+                                    % d["version"], parent=root):
+                                go = False
+                                break
+                        installed = go and ntw3check.install(root, log=step)
+                        step(f"ntw3 check: installed={installed}")
+                        if installed:
+                            # Start again, so the crash fixes are checked
+                            # against the new packs.
+                            import selfupdate
+                            if selfupdate.restart_self(log=step):
+                                root.destroy()
+                                return 0
                             messagebox.showinfo(
                                 "NTW3 Ladder",
-                                "Redcoatz has closed so the installer can "
-                                "run. Install NTW3 %s with Napoleon closed, "
-                                "then start Redcoatz again." % d["version"],
-                                parent=root)
-                        else:
-                            messagebox.showinfo(
-                                "NTW3 Ladder",
-                                "Redcoatz only runs on NTW3 %s, so it has "
-                                "closed. Nothing was changed and nothing was "
-                                "uploaded." % d["version"],
-                                parent=root)
+                                "NTW3 %s is installed. Start Redcoatz again "
+                                "to play." % d["version"], parent=root)
+                            root.destroy()
+                            return 4
+                        messagebox.showwarning(
+                            "NTW3 Ladder", ntw3check.failed_text(d), parent=root)
+                    if (d["action"] == ntw3check.REQUIRE
+                            and choice != ntw3check.LATER):
+                        messagebox.showinfo(
+                            "NTW3 Ladder",
+                            "Redcoatz only runs on NTW3 %s, so it has "
+                            "closed. Nothing was uploaded." % d["version"],
+                            parent=root)
                         root.destroy()
                         return 4
                 else:
@@ -711,6 +745,75 @@ def main():
         except Exception as e:                # noqa: BLE001
             step(f"results hook skipped: {e!r}")
 
+    # The army hook: the lobby's half of the Armies menu. A script of ours
+    # placed beside the game's data, which runs NTW3's own lobby script and
+    # then lets the panel read and fill the army. Same rules as the results
+    # hook: kept current before every launch, never while the game is
+    # running, never fatal, and only on the NTW3 it was tried on. Before the
+    # panel is built, which shows its Armies button when the hook is there.
+    # See client/gamefiles and armyhook.py.
+    if not args.demo and not args.no_game:
+        try:
+            import armyhook
+            if args.no_army_hook:
+                armyhook.restore(log=step)
+                step("army hook: not wanted")
+            else:
+                ok = armyhook.apply(log=step)
+                step(f"army hook: {'in place' if ok else 'not installed'}")
+        except Exception as e:                # noqa: BLE001
+            step(f"army hook skipped: {e!r}")
+
+    # No NTW3, one with a part missing, or one with a file that is not the
+    # size the installers left it: the installer, and nothing else. No panel
+    # and no ladder until it is mended (the user's rule, 29 November 2026:
+    # "do not open the main client... just stay on the installer until it's
+    # fixed. I don't want to rely on people navigating a menu if their
+    # installation is corrupted"). Nothing is downloaded until the player
+    # clicks Install or Repair and agrees. Once the install is whole,
+    # Redcoatz starts again so its crash fixes are checked against the new
+    # files; closing the installer before that closes Redcoatz.
+    if not args.demo and not args.no_game and not args.game_path:
+        why = None
+        try:
+            import ntw3setup
+            why = ntw3setup.not_whole(log=step, sizes=not args.no_file_check,
+                                      tool=not args.no_ntw3_check)
+            if why is None and gamelaunch.find_launcher() is None:
+                why = "no NTW3 launcher found"
+        except Exception as e:                # noqa: BLE001 - never fatal
+            step(f"setup check failed, continuing without it: {e!r}")
+        if why:
+            step(f"NTW3 is not whole ({why}); opening the installer, no panel")
+            whole = False
+            try:
+                import ntw3check
+                ntw3check.install(root, log=step, auto=None)
+                whole = (ntw3setup.not_whole(log=step, sizes=not args.no_file_check,
+                                             tool=not args.no_ntw3_check) is None
+                         and gamelaunch.find_launcher() is not None)
+            except Exception as e:            # noqa: BLE001
+                step(f"the installer failed to open: {e!r}")
+            step(f"installer closed; NTW3 whole: {whole}")
+            from tkinter import messagebox
+            if whole:
+                import selfupdate
+                if selfupdate.restart_self(log=step):
+                    root.destroy()
+                    return 0
+                messagebox.showinfo(
+                    "NTW3 Ladder",
+                    "NTW3 is installed. Start Redcoatz again to play.",
+                    parent=root)
+            else:
+                messagebox.showinfo(
+                    "NTW3 Ladder",
+                    "NTW3 is not complete yet, so Redcoatz has closed.\n\n"
+                    "Start Redcoatz again to carry on with the installer.",
+                    parent=root)
+            root.destroy()
+            return 4
+
     # The panel first, so it is on screen for the launch: what the launcher
     # is doing (starting Steam, waiting for it to sign in) is written in its
     # footer, and nothing pops up over it. It stays up until the battle
@@ -721,46 +824,12 @@ def main():
     root.deiconify()
     step("panel is up; running")
 
-    # No NTW3, or one with a part missing: offer the installer instead of a
-    # launch that cannot work, or that would start an older NTW3. It only
-    # shows what is missing; nothing is downloaded until the player clicks
-    # Install and agrees. Redcoatz is started again afterwards, so its crash
-    # fixes are checked against the new files.
-    needs_setup = False
-    if not args.demo and not args.no_game and not args.game_path:
-        try:
-            import ntw3setup
-            lacking = ntw3setup.missing_markers()
-            if gamelaunch.find_launcher() is None:
-                step("no NTW3 launcher found; opening the setup screen")
-                needs_setup = True
-            elif lacking:
-                step(f"NTW3 is incomplete ({len(lacking)} files missing, first "
-                     f"{lacking[0]}); opening the setup screen, not starting the game")
-                needs_setup = True
-        except Exception as e:                # noqa: BLE001 - never fatal
-            step(f"setup check failed, continuing without it: {e!r}")
-        if needs_setup:
-            def carry_on():
-                # Everything is installed: start again, so the crash fixes
-                # are checked against the new files and the game is started
-                # the usual way.
-                step("NTW3 installed; restarting Redcoatz to start the game")
-                if selfupdate.restart_self(log=step):
-                    root.after(0, root.destroy)
-                else:
-                    panel.set_launch_note("NTW3 is installed: restart Redcoatz to play")
-            panel.setup_done = carry_on
-            root.after(600, panel.open_setup)
-            root.after(700, panel.set_launch_note,
-                       "NTW3 is not complete: use the installer")
-
     # Start the game last, once the terms are settled and the first upload is
     # done, so the launcher does not cover the windows the player must answer.
     # On its own thread: the wait for Steam can run a minute, and the panel
     # has to keep drawing through it. Progress goes to the footer via the Tk
     # thread.
-    if not args.demo and not args.no_game and not needs_setup:
+    if not args.demo and not args.no_game:
         def note(text):
             root.after(0, panel.set_launch_note, text)
 

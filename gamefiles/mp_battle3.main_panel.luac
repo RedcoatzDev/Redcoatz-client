@@ -1,0 +1,346 @@
+-- REDCOATZ ARMY HOOK 1
+--
+-- Placed by the Redcoatz client as a loose file under the game's data folder,
+-- where it is read in place of the lobby script inside NTW3's pack. It does
+-- two things, in this order:
+--
+--   1. It runs NTW3's own lobby script, unchanged. The client copies that
+--      script out of the player's own pack into a file beside this one
+--      (see armyhook.py); nothing of the mod is shipped with Redcoatz.
+--   2. It adds the Armies menu's other half: the Redcoatz client can ask what
+--      army is in the lobby and can fill it from a list of unit names.
+--
+-- The two talk through two text files in %APPDATA%/ntw3ladder: army_cmd.txt
+-- (read here, once a second while the lobby is on screen, then deleted) and
+-- army_out.txt (written here). Without a command file nothing happens.
+--
+-- The command file holds data only, never code:
+--     <number> state            what is selected, the army, the cards on offer
+--     <number> load             then one unit key per line
+-- Anything else is refused whole. A unit is added exactly as a click on its
+-- recruit card adds it: the card's own details go to the army box's AddUnit,
+-- which applies every limit of the mod (10,000 gold, 31 units, the caps). A
+-- unit with no card on screen is not on offer in this lobby and is skipped,
+-- so nothing can be loaded that could not be clicked. Nothing is loaded once
+-- the player has declared ready.
+
+-- 1. NTW3's own lobby script, in this script's place and surroundings.
+do
+  local path = "data/ui/frontend ui/mp_battle3.main_panel.redcoatz-original"
+  local f = io.open(path, "rb")
+  if f == nil then
+    error("Redcoatz: NTW3's lobby script is not beside the army hook (" .. path .. ")")
+  end
+  local code = f:read("*a")
+  f:close()
+  local chunk, err = loadstring(code, "=mp_battle3.main_panel")
+  if chunk == nil then
+    error("Redcoatz: NTW3's lobby script did not load: " .. tostring(err))
+  end
+  setfenv(chunk, getfenv(1))
+  chunk()
+end
+
+-- 2. Ours. Set up inside pcall: whatever goes wrong here, the lobby above is
+-- already whole and stays as NTW3 made it.
+pcall(function()
+  local RZ = {
+    dir = tostring(os.getenv("APPDATA")) .. "/ntw3ladder/",
+    poll_at = 0,        -- when to look for a command next
+    last = nil,         -- the last command's text: never the same one twice
+    job = nil,          -- a load in progress
+    ready = false,      -- the local player has declared ready
+    countdown_until = 0, -- the battle's countdown was last heard from before this
+    prefs = nil         -- the lobby's settings, as the game handed them to Initialise
+  }
+  -- One unit every STEP seconds: about as fast as quick clicking, and every
+  -- change is sent to the other players just as a click's is.
+  local STEP = 0.15
+  local MAX_KEYS = 40
+
+  -- The lobby's own parts, found the way its script finds them.
+  local this = UIComponent(Address)
+  local box, list
+  local function army_box()
+    if box == nil then
+      box = UIComponent(this:Find("army_box"))
+    end
+    return box
+  end
+  local function unit_list()
+    if list == nil then
+      local address = this:Find("recruit_cards_area_artillery", false)
+      if address ~= nil then
+        list = UIComponent(address)
+      end
+    end
+    return list
+  end
+
+  local function clean(v)
+    return (string.gsub(tostring(v), "[%c]", " "))
+  end
+
+  local function write(lines, id)
+    lines[#lines + 1] = "end\t" .. tostring(id)
+    local f = io.open(RZ.dir .. "army_out.txt", "w")
+    if f ~= nil then
+      f:write(table.concat(lines, "\n") .. "\n")
+      f:close()
+    end
+  end
+
+  -- Why the army cannot be changed right now, or nil when it can.
+  local function blocked()
+    local prefs = RZ.prefs
+    if prefs == nil or prefs.map == nil or unit_list() == nil then
+      return "no lobby"
+    end
+    if prefs.map.IsHistoric == true or prefs.map.IsNaval == true then
+      return "this battle has fixed armies"
+    end
+    if RZ.ready then
+      return "you have declared ready"
+    end
+    if os.clock() < RZ.countdown_until then
+      return "the battle is starting"
+    end
+    if mp_interface ~= nil and mp_interface:LocalPlayerSpectating() == true then
+      return "you are spectating"
+    end
+    return nil
+  end
+
+  -- The lobby as it stands: faction, money, the army in order, and (when
+  -- asked) every recruit card on screen.
+  local function report(id, status, offers, results)
+    local out = {"redcoatz-army\t1", "id\t" .. tostring(id), "status\t" .. status}
+    local ok, err = pcall(function()
+      local why = blocked()
+      if why ~= nil then
+        out[#out + 1] = "blocked\t" .. why
+      end
+      if RZ.prefs == nil then
+        return
+      end
+      out[#out + 1] = "faction\t" .. clean(army_box():LuaCall("CurrentFaction"))
+      out[#out + 1] = "funds\t" .. clean(RZ.prefs.allowed_funds)
+      out[#out + 1] = "spent\t" .. clean(army_box():LuaCall("SpentFunds"))
+      out[#out + 1] = "limit\t" .. clean(army_box():LuaCall("UnitLimit"))
+      local setup = army_box():LuaCall("BuildSetup")
+      if setup ~= nil and setup.Units ~= nil then
+        for i, u in ipairs(setup.Units) do
+          out[#out + 1] = "army\t" .. clean(u.Key) .. "\t" .. clean(u.MPCost) .. "\t" ..
+            clean(u.Men) .. "\t" .. clean(u.Class) .. "\t" .. clean(u.Name)
+        end
+      end
+      local cards = unit_list()
+      if offers and cards ~= nil then
+        for i = 0, cards:ChildCount() - 1 do
+          local d = UIComponent(cards:Find(i)):GlobalExists("UnitDetails")
+          if d ~= nil then
+            out[#out + 1] = "offer\t" .. clean(d.Key) .. "\t" .. clean(d.MPCost) .. "\t" ..
+              clean(d.Men) .. "\t" .. clean(d.Class) .. "\t" .. clean(d.Cap) .. "\t" ..
+              (d.Capped == true and "0" or "1") .. "\t" .. clean(d.Name)
+          end
+        end
+      end
+    end)
+    if not ok then
+      out[#out + 1] = "error\t" .. clean(err)
+    end
+    for _, r in ipairs(results or {}) do
+      out[#out + 1] = "result\t" .. r
+    end
+    write(out, id)
+  end
+
+  -- The command file, parsed: id, verb, keys. Nil when there is none; a table
+  -- with bad = true when it is not exactly what is allowed.
+  local function command()
+    local f = io.open(RZ.dir .. "army_cmd.txt", "r")
+    if f == nil then
+      return nil
+    end
+    local text = f:read("*a")
+    f:close()
+    pcall(os.remove, RZ.dir .. "army_cmd.txt")
+    if text == nil or text == RZ.last then
+      return nil
+    end
+    RZ.last = text
+    local cmd = {keys = {}}
+    local n = 0
+    for line in string.gmatch(text, "[^\r\n]+") do
+      n = n + 1
+      if n == 1 then
+        cmd.id, cmd.verb = string.match(line, "^(%d+) (%a+)$")
+        if cmd.id == nil or #cmd.id > 12 then
+          return {bad = true, id = 0}
+        end
+      elseif string.match(line, "^[%w_]+$") ~= nil and #line <= 96 and #cmd.keys < MAX_KEYS then
+        cmd.keys[#cmd.keys + 1] = line
+      else
+        return {bad = true, id = cmd.id}
+      end
+    end
+    if cmd.id == nil then
+      return {bad = true, id = 0}
+    end
+    if cmd.verb == "state" and #cmd.keys == 0 then
+      return cmd
+    end
+    if cmd.verb == "load" and #cmd.keys > 0 then
+      return cmd
+    end
+    return {bad = true, id = cmd.id}
+  end
+
+  -- Add one unit the way a click on its card does. Says what became of it.
+  local function add(key)
+    local address = unit_list():Find("entry_" .. key, false)
+    if address == nil then
+      return "not on offer"
+    end
+    local d = UIComponent(address):GlobalExists("UnitDetails")
+    if d == nil then
+      return "not on offer"
+    end
+    local spent = tonumber(army_box():LuaCall("SpentFunds")) or 0
+    local cost = tonumber(d.MPCost) or 0
+    if spent + cost > (tonumber(RZ.prefs.allowed_funds) or 0) then
+      return "over the lobby's funds"
+    end
+    if army_box():LuaCall("AddUnit", d) == true then
+      return "added"
+    end
+    return "refused by the lobby's limits"
+  end
+
+  -- One step of a load: the first empties the army, each one after adds a unit.
+  local function step(job)
+    local why = blocked()
+    if why == nil and army_box():LuaCall("CurrentFaction") ~= job.faction then
+      why = "the faction changed"
+    end
+    if why ~= nil then
+      RZ.job = nil
+      job.results[#job.results + 1] = "stopped\t" .. why
+      report(job.id, "stopped", false, job.results)
+      return
+    end
+    if job.i == 0 then
+      -- Empty, through the function the lobby's own reset and Load button use.
+      SetCost(army_box():LuaCall("SetSetup", {Faction = job.faction, Units = {}, Ships = {}}, true))
+      job.i = 1
+      return
+    end
+    if job.again == nil then
+      local key = job.keys[job.i]
+      local res = add(key)
+      job.results[#job.results + 1] = key .. "\t" .. res
+      if res ~= "added" and res ~= "not on offer" then
+        job.refused[#job.refused + 1] = {at = #job.results, key = key}
+      end
+      job.i = job.i + 1
+      if job.i <= #job.keys then
+        return
+      end
+      -- Once more for the units the lobby refused: on a corps list a brigade
+      -- completed later lowers the price, and a unit that did not fit then
+      -- may fit now. One more try each, never a third.
+      job.again = 1
+    end
+    local r = job.refused[job.again]
+    if r ~= nil then
+      if add(r.key) == "added" then
+        job.results[r.at] = r.key .. "\tadded"
+      end
+      job.again = job.again + 1
+      return
+    end
+    RZ.job = nil
+    report(job.id, "done", false, job.results)
+  end
+
+  local function handle(cmd, now)
+    if cmd.bad then
+      write({"redcoatz-army\t1", "id\t" .. tostring(cmd.id), "status\tbad command"}, cmd.id)
+    elseif cmd.verb == "state" then
+      report(cmd.id, "state", true, nil)
+    else
+      local why = blocked()
+      if why ~= nil then
+        report(cmd.id, "stopped", false, {"stopped\t" .. why})
+      else
+        RZ.job = {id = cmd.id, keys = cmd.keys, i = 0, results = {}, refused = {}, at = now,
+          faction = army_box():LuaCall("CurrentFaction")}
+      end
+    end
+  end
+
+  local function tick()
+    local now = os.clock()
+    local job = RZ.job
+    if job ~= nil then
+      if now >= job.at then
+        job.at = now + STEP
+        local ok, err = pcall(step, job)
+        if not ok then
+          RZ.job = nil
+          write({"redcoatz-army\t1", "id\t" .. tostring(job.id), "status\tfailed",
+            "error\t" .. clean(err)}, job.id)
+        end
+      end
+      return
+    end
+    if now < RZ.poll_at then
+      return
+    end
+    RZ.poll_at = now + 1
+    local cmd = command()
+    if cmd == nil then
+      return
+    end
+    local ok, err = pcall(handle, cmd, now)
+    if not ok then
+      RZ.job = nil
+      write({"redcoatz-army\t1", "id\t" .. tostring(cmd.id), "status\tfailed",
+        "error\t" .. clean(err)}, cmd.id)
+    end
+  end
+
+  -- The lobby's own functions run first and untouched; ours follows inside
+  -- pcall, so nothing here can stop the lobby.
+  local lobby_Initialise = Initialise
+  local lobby_OnUpdate = OnUpdate
+  local lobby_OnPlayerReadyChanged = OnPlayerReadyChanged
+  local lobby_OnStartCountDown = OnStartCountDown
+  if lobby_Initialise == nil or lobby_OnUpdate == nil or lobby_OnPlayerReadyChanged == nil
+      or lobby_OnStartCountDown == nil then
+    -- Not the lobby script this was written for: leave it entirely alone.
+    return
+  end
+  function Initialise(prefs)
+    RZ.prefs = prefs
+    return lobby_Initialise(prefs)
+  end
+  function OnUpdate()
+    lobby_OnUpdate()
+    pcall(tick)
+  end
+  function OnPlayerReadyChanged(id, ready)
+    lobby_OnPlayerReadyChanged(id, ready)
+    pcall(function()
+      if id == mp_interface:LocalPlayerSlot() then
+        RZ.ready = ready == true
+      end
+    end)
+  end
+  function OnStartCountDown(seconds_remaining)
+    lobby_OnStartCountDown(seconds_remaining)
+    -- Told again on every tick of the countdown, so a few seconds' memory is
+    -- enough and nothing stays set when the countdown is called off.
+    RZ.countdown_until = seconds_remaining ~= -1 and os.clock() + 3 or 0
+  end
+end)
