@@ -86,6 +86,22 @@ def with_urls(doc):
     return doc
 
 
+#: The copy of the install list that ships inside this program. The look at
+#: every start uses it, so that look needs no network at all. It is the same
+#: file as the one in the public repository at the time of the build.
+BUNDLED = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                       "install_manifest.json")
+
+
+def bundled_manifest(path=None):
+    """The install list this program was built with."""
+    with open(path or BUNDLED, encoding="utf-8") as f:
+        doc = json.load(f)
+    if doc.get("schema") != 1 or not doc.get("steps"):
+        raise SetupError("The install list inside this program cannot be read.")
+    return doc
+
+
 def fetch_manifest(url=MANIFEST_URL, timeout=15):
     """The install list from the public repository. Raises on any failure:
     without it there is nothing to do, and guessing would be worse."""
@@ -179,8 +195,10 @@ def _file_ok(game, entry, check_crc=True):
     except OSError:
         return None                           # absent, as distinct from wrong
     if check_crc and entry.get("crc32"):
+        good = {entry["crc32"]} | {a["crc32"] for a in LAUNCHER_REWRITES.get(entry["path"], [])
+                                   if a["bytes"] == entry["bytes"]}
         try:
-            return _crc32(p) == entry["crc32"]
+            return _crc32(p) in good
         except OSError:
             return False
     return True
@@ -246,6 +264,258 @@ def missing_markers(game=None):
     return [m for m in MARKERS if not os.path.isfile(os.path.join(game, *m.split("/")))]
 
 
+# --------------------------------------------------------------------------
+# Every installed file, against the install list
+
+MISSING_FILE, WRONG_SIZE, WRONG_CONTENT, UNREADABLE = "missing", "size", "content", "unreadable"
+
+#: Folders the NTW3 launcher writes to itself on every launch, from the
+#: options the player picked (music, tint). On a working install on 29
+#: November 2026 both files there differed from the installer's and carried
+#: the time of the last launch. Never damage.
+LAUNCHER_WRITES = ("data/NTW3/Temp/",)
+
+#: Files the NTW3 launcher rewrites in place when it starts the game, at the
+#: same length and with a fixed date, and the form it leaves each in. Both
+#: forms are good: the installer's (in the install list) until the first
+#: launch, the launcher's after it. Found on 29 November 2026: a repair put
+#: the 9.6 patch's own db.9601.pack back (the full read then passed), the
+#: game was launched once, and the file was again the one dated 11 July
+#: 2024, byte for byte the copy this install had had since 2024. One table
+#: differs from the patch's (ntw3_land_units, about 3,000 places). Reading
+#: it as damage sent a player round a repair that the next launch undid.
+#:
+#: The launcher's form is the same for every player: the launcher (read on
+#: 29 November 2026, script main_9.6_debug) unpacks the db from
+#: NTW3/Standard/arch96_x32.dll, a 7z archive, at every launch, then checks
+#: its SHA-256 against the value below, which is written in its own code,
+#: and refuses to start the game if it differs.
+LAUNCHER_REWRITES = {
+    "data/NTW3/Version96/Data/db.9601.pack": [
+        {"label": "as the NTW3 launcher leaves it", "bytes": 53617370, "crc32": "3a242873",
+         "sha256": "5803f1835c5c3b4ca56a2c0861141c3b41c7eba5f55756665e0872b0f727e3a4"},
+        # Not accepted: the db in NTW3/Standard/arch96_x64.dll (CRC 26a1d341,
+        # one unit's cost differs). The launcher's code calls it the
+        # "nocompat" file and only checks that archive's own checksum; it
+        # never installs it. A game holding it was put that way by hand.
+    ],
+}
+
+
+def expected(manifest):
+    """{path: {"step": id, "states": [{"bytes", "crc32" or "sha256", "label"}]}}
+    for every file the steps put down.
+
+    The step is the last one that writes the file whole, which is the one to
+    run again when it is damaged. A file the 9.6.1 tool rewrites has several
+    good states: the tool's output, and each form the tool accepts as input
+    (the 9.6 pack, with or without the 23e repair), because 9.6.1 is asked
+    for, not forced, and a player without it is not damaged.
+    """
+    out = {}
+    for step in manifest["steps"]:
+        for f in step.get("files", []):
+            out[f["path"]] = {"step": step["id"], "states": [dict(f, label=step["version"])]}
+        accepts = {i["path"]: i["accepts"] for i in step.get("inputs", [])}
+        for o in step.get("outputs", []):
+            states = [dict(o, label=step["version"])]
+            states += [dict(a) for a in accepts.get(o["path"], [])]
+            prior = out.get(o["path"])
+            if prior:
+                states += prior["states"]
+            out[o["path"]] = {"step": prior["step"] if prior else step["id"],
+                              "states": states, "tool": step["id"]}
+    for path, forms in LAUNCHER_REWRITES.items():
+        if path in out:
+            out[path]["states"] = out[path]["states"] + [dict(a) for a in forms]
+    return out
+
+
+def _hashes(path, want_crc, want_sha, chunk=8 << 20, tick=None, stop=None):
+    """(crc32 hex or None, sha256 hex or None) in one read."""
+    crc, sha = 0, hashlib.sha256() if want_sha else None
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            if stop and stop():
+                raise SetupError("Stopped.")
+            if want_crc:
+                crc = zlib.crc32(block, crc)
+            if sha is not None:
+                sha.update(block)
+            if tick:
+                tick(len(block))
+    return ("%08x" % crc if want_crc else None, sha.hexdigest() if sha is not None else None)
+
+
+def verify(manifest, game, deep=True, progress=None, stop=None):
+    """Every file of the install list that is not as a step left it:
+    [{"path", "step", "why", "bytes" (expected), "found" (size or None)}].
+
+    Sizes always; deep also reads every file and compares its checksum,
+    which is the only way to see a file that is the right length and wrong
+    inside. That reads the whole install (about 17 GB): tens of seconds from
+    an SSD, minutes from a hard disk. progress(done_bytes, total_bytes).
+    Only files of steps that are installed are looked at: a step that is
+    not there yet is the installer's ordinary business, not damage.
+    """
+    there = {s["id"] for s, st in detect(manifest, game, check_crc=False) if st == INSTALLED}
+    exp = {p: e for p, e in expected(manifest).items()
+           if e["step"] in there and not p.startswith(LAUNCHER_WRITES)}
+    bad, todo_deep = [], []
+    for path, e in exp.items():
+        p = os.path.join(game, *path.split("/"))
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            bad.append({"path": path, "step": e["step"], "why": MISSING_FILE,
+                        "bytes": e["states"][0]["bytes"], "found": None})
+            continue
+        fits = [st for st in e["states"] if st["bytes"] == size]
+        if not fits:
+            bad.append({"path": path, "step": e["step"], "why": WRONG_SIZE,
+                        "bytes": e["states"][0]["bytes"], "found": size})
+        elif deep:
+            todo_deep.append((path, p, e, fits, size))
+    total = sum(t[4] for t in todo_deep)
+    done = [0]
+
+    def tick(n):
+        done[0] += n
+        if progress:
+            progress(done[0], total)
+
+    for path, p, e, fits, size in todo_deep:
+        try:
+            crc, sha = _hashes(p, any("crc32" in st for st in fits),
+                               any("sha256" in st for st in fits), tick=tick, stop=stop)
+        except OSError:
+            bad.append({"path": path, "step": e["step"], "why": UNREADABLE,
+                        "bytes": size, "found": size})
+            continue
+        # A state the list gives no checksum for is known by its size alone.
+        if not any((st.get("crc32") and st["crc32"] == crc) or
+                   (st.get("sha256") and st["sha256"] == sha) or
+                   not (st.get("crc32") or st.get("sha256")) for st in fits):
+            bad.append({"path": path, "step": e["step"], "why": WRONG_CONTENT,
+                        "bytes": size, "found": size})
+    return sorted(bad, key=lambda b: b["path"])
+
+
+def repair_steps(manifest, problems):
+    """The ids of the steps to run again to mend these files, in order.
+
+    The step that owns a damaged file, and then every later step that
+    writes a file an earlier re-run step also writes: running 9.4 again
+    puts back files 9.5 had replaced, so 9.5 must follow it, and the 9.6.1
+    tool must follow any step that puts back a pack it rewrites.
+
+    When the tool has to run again, every step that writes any of its packs
+    runs again first, so all four packs are back in their 9.6 form. The
+    tool is known to accept four 9.6 packs; what it does with one 9.6 pack
+    beside three it has already rewritten has not been tried, and a repair
+    is no place to find out. A damaged 9.5 file on a 9.6.1 install so costs
+    the 9.4 download as well; a damaged 9.6 file, the common case, does not
+    involve the tool at all.
+    """
+    def writes(step):
+        return {f["path"] for f in step.get("files", [])} |                {o["path"] for o in step.get("outputs", [])}
+
+    again = {b["step"] for b in problems}
+    while True:
+        touched, out = set(), []
+        for step in manifest["steps"]:
+            if step["id"] in again or (writes(step) & touched):
+                out.append(step["id"])
+                touched |= writes(step)
+        need = set()
+        for step in manifest["steps"]:
+            if step["id"] in out and step["run"]["kind"] == "tool":
+                packs = {o["path"] for o in step.get("outputs", [])}
+                need |= {t["id"] for t in manifest["steps"]
+                         if t["run"]["kind"] != "tool" and
+                         packs & {f["path"] for f in t.get("files", [])}}
+        if need <= set(out):
+            return out
+        again |= need
+
+
+def describe_problems(manifest, problems, limit=4):
+    """A few lines for the player: how many files, which, and the remedy."""
+    if not problems:
+        return "Every NTW3 file is as the installers left it."
+    titles = {s["id"]: s for s in manifest["steps"]}
+    ids = repair_steps(manifest, problems)
+    words = {MISSING_FILE: "missing", WRONG_SIZE: "wrong size",
+             WRONG_CONTENT: "damaged", UNREADABLE: "cannot be read"}
+    lines = ["%d NTW3 file%s not as the installers left %s:" % (
+        len(problems), " is" if len(problems) == 1 else "s are",
+        "it" if len(problems) == 1 else "them")]
+    lines += ["  %s (%s)" % (b["path"], words[b["why"]]) for b in problems[:limit]]
+    if len(problems) > limit:
+        lines.append("  and %d more" % (len(problems) - limit))
+    size = sum(titles[i]["download"]["bytes"] for i in ids)
+    lines.append("Repair installs %s again (%.1f GB to download)." % (
+        ", ".join(titles[i]["version"] for i in ids), size / 1e9))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# The look at every start
+
+def startup_check(load=None, log=print):
+    """(install list, problems) from every file's size, or (None, []) when
+    it cannot be said: no game, or NTW3 not all there (the installer's own
+    business).
+
+    No network: the list is the one built into this program (the user's
+    decision, 29 November 2026: "we need to embed the install list in the
+    code"). Sizes only, a few milliseconds. A file that is the right length
+    and wrong inside is only seen by the installer window's Check files,
+    which reads all of it and is too slow for every start. Never raises.
+    """
+    try:
+        state, game = napoleon()
+        if state != "installed" or not game:
+            return None, []
+        m = (load or bundled_manifest)()
+        if any(st != INSTALLED for _, st in detect(m, game, check_crc=False)[:-1]):
+            return None, []
+        bad = verify(m, game, deep=False)
+        log("file check: %d of the install list's files are missing or the wrong size%s" % (
+            len(bad), "".join("; %s %s (%s, expected %s)" % (b["path"], b["why"], b["found"], b["bytes"])
+                              for b in bad[:20])))
+        return m, bad
+    except Exception as e:                      # noqa: BLE001 - a look, never fatal
+        log(f"file check skipped: {e!r}")
+        return None, []
+
+
+def not_whole(log=print, sizes=True, load=None, tool=True):
+    """Why this NTW3 must go through the installer before anything else, as
+    a few words for the log, or None when it is whole (or there is no game
+    to look at, which is the installer's first row and is found by the
+    launcher check). A step that is not installed is a reason, the 9.6.1
+    tool's included (the user's rule, 29 November 2026: "have missing 9.6.1
+    count as broken"); tool=False leaves that one out."""
+    lacking = missing_markers()
+    if lacking:
+        return "%d key file(s) missing, first %s" % (len(lacking), lacking[0])
+    if sizes:
+        _doc, wrong = startup_check(load=load, log=log)
+        if wrong:
+            return "%d file(s) missing or the wrong size, first %s" % (len(wrong), wrong[0]["path"])
+    if tool:
+        try:
+            state, game = napoleon()
+            if state == "installed" and game:
+                for step, st in detect((load or bundled_manifest)(), game, check_crc=False):
+                    if st != INSTALLED:
+                        return "NTW3 %s is %s" % (step["version"], st)
+        except Exception as e:                  # noqa: BLE001 - a look, never fatal
+            log(f"step check skipped: {e!r}")
+    return None
+
+
 def todo(states, chosen=None):
     """The steps to run, in order: every one not installed, or only the chosen
     ids for a custom install. A chosen step that needs an earlier, unchosen
@@ -290,6 +560,18 @@ def writable(game):
         os.remove(probe)
         return True
     except OSError:
+        return False
+
+
+def game_running():
+    """Is Napoleon running? It holds its packs open, and the installers then
+    stop with "Some files could not be created" partway through (seen on 29
+    November 2026, a repair started from the menu with the game up). False
+    when that cannot be told."""
+    try:
+        from lobby_memory import find_game
+        return bool(find_game()[0])
+    except Exception:                           # noqa: BLE001
         return False
 
 

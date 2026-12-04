@@ -595,6 +595,23 @@ def _map_label_on_widgets(h, ws, want):
     return 0
 
 
+#: Widgets on screen only while units are being placed, before the fighting.
+#: From one recorded battle (scratch/widgetwatch.log): both appear with the
+#: battle's widgets and go for good when the fighting starts. These two never
+#: flickered through deployment; deployment_end_mp did, once, for a second,
+#: so it is not used.
+DEPLOYMENT_WIDGETS = ("deployment_end", "battle_deployables_panel")
+
+
+def in_deployment(pid, base=None):
+    """True while the deployment panel is on screen. None when unreadable.
+
+    The same three answers as in_battle: True is a sighting, False is "looked
+    and it is not there", None is "could not look".
+    """
+    return _screen_has(pid, base, DEPLOYMENT_WIDGETS)
+
+
 def in_battle(pid, base=None):
     """True when the battle's own UI is on screen. None when unreadable.
 

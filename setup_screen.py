@@ -47,11 +47,25 @@ class SetupScreen:
     """The window. `loader()` returns the install list (ntw3setup.fetch_manifest
     by default) and runs on a thread so a slow GitHub does not freeze it.
     `on_close(ready)` is called once when the window goes, with whether every
-    step is installed."""
+    step is installed.
+
+    `auto` is the id of a step the player has already said yes to somewhere
+    else (the 9.6.1 question at start-up). When that step is the only one
+    missing, it starts without the Install click and without the second
+    question, and the window closes itself once it is installed. In every
+    other case (more is missing, it fails, the packs are not recognised) the
+    window behaves as usual and waits for the player."""
 
     def __init__(self, parent, loader=None, engine=ntw3setup, on_close=None,
-                 title="NTW3 Installer by Redcoatz", log=print):
+                 title="NTW3 Installer by Redcoatz", log=print, auto=None):
         self.e = engine
+        self.auto = auto
+        self.auto_ran = False
+        #: Files not as the installers left them (ntw3setup.verify), and
+        #: whether the full read has been done since the window opened.
+        self.damaged = []
+        self.checked = False
+        self.checking = False
         self.loader = loader or engine.fetch_manifest
         self.on_close = on_close
         self.log = log
@@ -100,6 +114,8 @@ class SetupScreen:
 
         buttons = tk.Frame(win, bg=BG)
         buttons.pack(anchor="e", padx=26, pady=(12, 20))
+        self.verify = self._button(buttons, "Check files", self.check_files)
+        self.verify.pack(side="left", padx=6)
         self.go = self._button(buttons, "Install", self.install, primary=True)
         self.go.pack(side="left", padx=6)
         self.quit = self._button(buttons, "Close", self.close)
@@ -198,10 +214,65 @@ class SetupScreen:
         self.nap_state = nap
         self.states = self.e.detect(self.manifest, self.game) if nap == "installed" else \
             [(s, self.e.MISSING if i == 0 else self.e.BLOCKED) for i, s in enumerate(self.manifest["steps"])]
+        self._apply_damage()
         self.redraw()
 
+    def _apply_damage(self):
+        """Mark the steps that have to run again. Sizes are looked at every
+        time (a few milliseconds); a full read's findings are kept until the
+        files it named have changed size or the read is done again."""
+        if self.nap_state != "installed" or not hasattr(self.e, "verify"):
+            self.damaged = []
+            return
+        try:
+            quick = self.e.verify(self.manifest, self.game, deep=False)
+        except Exception as err:                # noqa: BLE001 - a check, never fatal
+            self.log("setup: file check failed: %r" % err)
+            quick = []
+        seen = {b["path"] for b in quick}
+        deep = [b for b in self.damaged
+                if b["why"] in (self.e.WRONG_CONTENT, self.e.UNREADABLE) and b["path"] not in seen]
+        self.damaged = quick + deep
+        again = set(self.e.repair_steps(self.manifest, self.damaged))
+        self.states = [(s, self.e.PARTIAL if s["id"] in again and st == self.e.INSTALLED else st)
+                       for s, st in self.states]
+
+    # ---- checking every file ----------------------------------------------
+
+    def check_files(self):
+        if self.running or self.checking or not self.manifest or self.nap_state != "installed":
+            return
+        self.checking, self.stop = True, False
+        self.error.config(text="")
+        self.go.config(state="disabled")
+        self.verify.config(text="Stop", command=self._stop_check)
+        self.summary.config(text="Checking every NTW3 file...")
+        threading.Thread(target=self._check_work, daemon=True, name="setup-check").start()
+
+    def _stop_check(self):
+        self.stop = True
+
+    def _check_work(self):
+        began = time.monotonic()
+
+        def progress(done, total):
+            self.q.put(("check_progress", done, total, time.monotonic() - began))
+        try:
+            bad = self.e.verify(self.manifest, self.game, deep=True, progress=progress,
+                                stop=lambda: self.stop)
+            self.q.put(("checked", bad))
+        except self.e.SetupError:
+            self.q.put(("check_stopped",))
+        except Exception as err:                # noqa: BLE001
+            self.q.put(("check_failed", "The check could not finish: %r" % err))
+
+    def _check_done(self):
+        self.checking = False
+        self.verify.config(text="Check files", command=self.check_files)
+        self.detect()
+
     def redraw(self):
-        if not self.manifest or self.running:
+        if not self.manifest or self.running or self.checking:
             return
         custom = self.mode.get() == "custom"
         if self.steam_ok:
@@ -239,8 +310,16 @@ class SetupScreen:
                 self._set(key, "failed", "The packs are not ones this repair recognises, so it "
                                          "would refuse. Reinstalling 9.4 to 9.6 fixes that.")
             elif st == self.e.PARTIAL:
-                self._set(key, "todo", "Incomplete: some files are missing or changed. "
-                                       "Installing it again repairs it. " + size)
+                mine = [b for b in self.damaged if b["step"] == key]
+                if mine:
+                    what = "%d file%s missing or damaged, for example %s. " % (
+                        len(mine), " is" if len(mine) == 1 else "s are",
+                        mine[0]["path"].rsplit("/", 1)[-1])
+                elif self.damaged:
+                    what = "Has to follow the repair of the step before it. "
+                else:
+                    what = "Incomplete: some files are missing or changed. "
+                self._set(key, "action", what + "Installing it again repairs it. " + size)
             elif custom and key not in chosen:
                 self._set(key, "skip", "Not selected. " + size)
             else:
@@ -281,11 +360,14 @@ class SetupScreen:
     def _summarise(self, all_done):
         plan = self._plan()
         if all_done:
-            self.summary.config(text="Everything is installed.")
+            self.summary.config(text="Everything is installed, and every file was read and is "
+                                     "as the installers left it." if self.checked else
+                                     "Everything is installed. Check files reads every file "
+                                     "to look for damage (about a minute).")
             self.go.config(text="Continue", command=self.close, state="normal")
             self.modes.pack_forget()
             return
-        self.go.config(text="Install", command=self.install)
+        self.go.config(text="Repair" if self.damaged else "Install", command=self.install)
         if self.nap_state != "installed":
             self.summary.config(text="Install Napoleon: Total War in Steam first.")
             self.go.config(state="disabled")
@@ -305,6 +387,8 @@ class SetupScreen:
             len(plan), "" if len(plan) == 1 else "s", gb(down), gb(need), gb(free))
         if extra:
             text += "\nAlso included, because the selection needs it: %s." % ", ".join(extra)
+        if self.damaged:
+            text = self.e.describe_problems(self.manifest, self.damaged) + "\n" + text
         self.summary.config(text=text)
         self.go.config(state="normal")
 
@@ -316,16 +400,37 @@ class SetupScreen:
 
     # ---- installing ---------------------------------------------------------
 
-    def install(self):
+    def _auto_start(self):
+        """Start the step the player already agreed to, if it is the whole
+        plan. Once: a failure leaves the ordinary screen."""
+        if not self.auto or self.auto_ran or self.running:
+            return
+        plan = self._plan()
+        if [s["id"] for s in plan] != [self.auto]:
+            self.log("setup: not starting %s by itself; the plan is %s"
+                     % (self.auto, [s["id"] for s in plan]))
+            self.auto = None
+            return
+        self.auto_ran = True
+        self.log("setup: starting %s, agreed to at start-up" % self.auto)
+        self.install(agreed=True)
+
+    def install(self, agreed=False):
         plan = self._plan()
         if not plan:
+            return
+        if getattr(self.e, "game_running", lambda: False)():
+            self.log("setup: Napoleon is running; not starting")
+            self.error.config(text="Napoleon: Total War is running. Close the game, then click "
+                                   "%s again. The game keeps its files open, so they cannot "
+                                   "be replaced while it runs." % self.go.cget("text"))
             return
         problem = self.e.check_room(plan, self.game)
         if problem:
             self.error.config(text=problem)
             return
-        if not messagebox.askyesno("Install NTW3", self.e.confirm_text(plan, self.manifest),
-                                   parent=self.win):
+        if not agreed and not messagebox.askyesno(
+                "Install NTW3", self.e.confirm_text(plan, self.manifest), parent=self.win):
             self.log("setup: the player declined")
             return
         self.error.config(text="")
@@ -335,6 +440,7 @@ class SetupScreen:
             r["box"].grid_forget()
         self.go.config(text="Stop", command=self._ask_stop, state="normal")
         self.quit.config(state="disabled")
+        self.verify.config(state="disabled")
         threading.Thread(target=self._work, args=(plan,), daemon=True, name="setup-work").start()
 
     def _ask_stop(self):
@@ -397,6 +503,7 @@ class SetupScreen:
                     self.sub.config(text=INTRO)
                     self._build_rows()
                     self.detect()
+                    self._auto_start()
                 elif kind == "load_error":
                     self.sub.config(text="The install list could not be read from GitHub.")
                     self.error.config(text=msg[1] + "\n\nCheck the connection and open this screen again.")
@@ -412,11 +519,40 @@ class SetupScreen:
                     self._bar(msg[1], None)
                     self._set(msg[1], "failed", "Did not finish.")
                     self.error.config(text=msg[2])
+                elif kind == "check_progress":
+                    _, done, total, elapsed = msg
+                    rate = done / max(elapsed, 0.001)
+                    left = (total - done) / rate if rate > 0 else 0
+                    self.summary.config(text="Checking every NTW3 file: %s of %s read, about %s left."
+                                        % (gb(done), gb(total),
+                                           "%d min" % (left // 60 + 1) if left >= 60
+                                           else "%d s" % max(1, left)))
+                elif kind == "checked":
+                    self.damaged = msg[1]
+                    self.checked = True
+                    self.log("setup: file check found %d problem(s)%s" % (
+                        len(msg[1]), "".join("; %s %s" % (b["path"], b["why"]) for b in msg[1][:20])))
+                    self._check_done()
+                elif kind == "check_stopped":
+                    self._check_done()
+                elif kind == "check_failed":
+                    self._check_done()
+                    self.error.config(text=msg[1])
                 elif kind == "finished":
                     self.running = False
+                    # What was mended is no longer damaged; what is left
+                    # shows again from the sizes, or from the next full read.
+                    self.damaged = []
+                    self.checked = False
                     self.quit.config(state="normal")
+                    self.verify.config(state="normal")
                     self.go.config(state="normal")
                     self.detect()
+                    # The step agreed to at start-up is in: nothing is left
+                    # for the player to read or click here.
+                    if (self.auto and self.auto_ran and self.states
+                            and all(st == self.e.INSTALLED for _, st in self.states)):
+                        self.win.after(1200, self.close)
         except queue.Empty:
             pass
         # While the game is missing, keep looking: the player is in Steam.

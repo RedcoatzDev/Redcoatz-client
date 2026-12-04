@@ -87,9 +87,11 @@ Redcoatz finds the `Napoleon.exe` process and opens it with read-only
 rights (`PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`). It reads the lobby's
 seat list (names, Steam IDs, the raw seat records), the lobby browser's
 entries, the map line, which screen the game is showing, and the end-of-battle
-results table. It never writes to the game's memory through these readers.
+results table. During a battle it also reads the game's battle clock (a
+step counter, about ten a second) and asks Windows how much memory the game
+process holds. It never writes to the game's memory through these readers.
 Modules: `lobby_memory.py`, `roster.py`, `live_seats.py`, `results.py`,
-`ladder_overlay.py`.
+`gamestats.py`, `ladder_overlay.py`.
 
 Since 0.8.4 the client does not interpret the seat records or the browser
 entries. It cuts the bytes and sends them to the ladder server (`POST
@@ -118,6 +120,7 @@ written.
 |---|---|---|---|---|
 | `data/NTW3/Version94/Graphics/variants94b.pack` | `fix23e.py` | Four texture paths in each of six unit entries, 1,344 bytes rewritten in place, file size unchanged. Fixes the "23e flag bearer" battle crash. | `redcoatz_backup/` beside the file | Yes, a dialog every time it is needed |
 | `mss32.dll` (the sound library) | `fixmiles.py` | Three bytes, fixing a crash when a sound ends at the wrong moment. | `redcoatz_backup/` in the game folder | Yes, same dialog |
+| `data/ui/frontend ui/mp_battle3.main_panel.luac` and `mp_battle3.main_panel.redcoatz-original` beside it | `armyhook.py` | A loose Lua file of ours that the game reads in place of the lobby script in NTW3's pack, and a copy of that script taken from your own `ui.9601.pack`. Ours runs NTW3's script unchanged, then lets the panel's Armies menu read the army in the lobby and fill it from a list of unit names, through two text files in `%APPDATA%\ntw3ladder` (`army_cmd.txt`, `army_out.txt`). Each unit is added the way a click on its card adds it, so the lobby's limits apply and a unit the lobby is not offering is left out. Only installed on the NTW3 it was tried on (9.6 / 9.6.1); taken out again on any other. | A lobby script there that is not ours is left alone and nothing is installed. `--no-army-hook` removes both files | Covered by the first-run terms, applied each launch |
 | `data/ui/battle ui/mp_postbattle_scripts/button_rematch.luac` | `postbattle_hook.py` | A loose Lua file that shadows the one in the game's pack. On the post-battle screen it writes the results table to `%APPDATA%\ntw3ladder\postbattle.json` and saves the replay. | Any foreign file found there is kept as `.redcoatz-backup` | Covered by the first-run terms, applied each launch |
 
 The two repairs are required: Redcoatz does not run on an install without
@@ -166,7 +169,9 @@ the program version in its User-Agent.
 | Lobby snapshot when a battle starts: map, host, each seat's name, Steam ID, alliance, box and army, as the server decoded them from the reading below | `POST /v1/gameStart` | `ladder_overlay.py` |
 | End-of-battle report: the same snapshot plus how it ended, the game's verdict and results table | `POST /v1/gameStart` with a `kind` | `ladder_overlay.py` |
 | During a battle, when the game stops counting a player: the same snapshot with kind `player_left` and a `left` list (name, Steam ID, how long ago). The list rides on the later reports of that battle too | `POST /v1/gameStart` | `ladder_overlay.py`, `peers.py` |
+| On every battle report: how far the game's own battle clock has run (`tick`) and how much memory the game process holds (`mem_mb`), so the server can tell how fast a battle ran | `POST /v1/gameStart` | `ladder_overlay.py`, `gamestats.py` |
 | Notice that the game closed | `POST /v1/gameClosed` | `ladder_overlay.py` |
+| An army you save from the Armies menu: its army list, unit names and the name you give it. The menu also asks for your saved armies, the shared ones and the list's ready-made builds | `POST` and `GET /v1/armies` | `armies.py` |
 | Desync log | `POST /v1/desyncs` | `desync.py` |
 | Steam ID and terms version accepted | `POST /v1/consent` | `consent.py` |
 | Which of the three fixes are applied | `POST /v1/clientStatus` | `clientstatus.py` |
@@ -174,8 +179,8 @@ the program version in its User-Agent.
 | The lobby as read: each seat record's 96 bytes with the name and army its pointers led to, the bytes around each lobby-browser entry (about 1.3 KB each), the map line the lobby draws and the Info line's map names. Sent when it changes. The server decodes who sits where and which map it is, and answers with the ratings the panel shows | `POST /v1/lobby` | `ladder_overlay.py` |
 | The global ladder, before the first lobby reading | `GET /v1/rankings` | `ladder_overlay.py` |
 | Fetched: map pictures, version check, ban check | `GET /v1/maps/...`, `/v1/client`, `/v1/banned` | `ladder_overlay.py`, `update.py` |
-| Fetched for the NTW3 installer, when you open it: the install list with every file's size and checksums | `raw.githubusercontent.com/RedcoatzDev/Redcoatz-client/main/install_manifest.json` | `ntw3setup.py`, `setup_screen.py` |
-| Downloaded and run by the NTW3 installer, only after you click Install and agree: the official NTW3 9.4, 9.5 and 9.6 installers and the 9.6.1 tool, each checked against the list above first | the `base` address in `install_manifest.json` (a Cloudflare R2 bucket) | `ntw3setup.py` |
+| Fetched for the NTW3 installer, when you open it: the install list with every file's size and checksums. (The look at every start, which compares the sizes of your NTW3 files with the list, uses the copy built into the program and needs no network) | `raw.githubusercontent.com/RedcoatzDev/Redcoatz-client/main/install_manifest.json` | `ntw3setup.py`, `setup_screen.py` |
+| Downloaded and run by the NTW3 installer, only after you click Install and agree (or, for the 9.6.1 tool alone, after you answer Yes to the 9.6.1 question at start-up): the official NTW3 9.4, 9.5 and 9.6 installers and the 9.6.1 tool, each checked against the list above first | the `base` address in `install_manifest.json` (a Cloudflare R2 bucket) | `ntw3setup.py` |
 | Fetched from GitHub, only after you agree: the latest release of this repository and its `Redcoatz.exe` | `api.github.com/repos/RedcoatzDev/Redcoatz-client/releases/latest`, the release's download | `selfupdate.py` |
 
 Updates are never automatic. When a newer version exists the panel offers it;
@@ -189,11 +194,12 @@ in and restarted (`selfupdate.py`).
 |---|---|
 | `ntw3ladder.py` | Entry point: update check, sign-in, terms, repairs, then the panel and the game |
 | `ladder_overlay.py` | The panel, the lobby and battle watchers, the reports to the server |
-| `lobby_memory.py`, `roster.py`, `live_seats.py`, `results.py` | Read-only readers of the game's memory |
+| `lobby_memory.py`, `roster.py`, `live_seats.py`, `results.py`, `gamestats.py` | Read-only readers of the game's memory |
 | `uploader.py`, `firstsync.py`, `desync.py` | Replay watching and upload |
 | `steamauth.py`, `consent.py`, `update.py`, `selfupdate.py` | Sign-in, terms, version checks, updating |
 | `fix23e.py`, `fixmiles.py`, `artilleryfix.py`, `fixbuffer.py` | The crash repairs |
 | `postbattle_hook.py`, `gamefiles/button_rematch.luac` | The post-battle Lua hook |
+| `armyhook.py`, `gamefiles/mp_battle3.main_panel.luac`, `armies.py` | The Armies menu: the lobby script, installing it, and talking to it |
 | `gamelaunch.py`, `gameprefs.py`, `lobby.py` | Finding the game, its settings, its chat files |
 | `nettrust.py`, `singleton.py`, `clientstatus.py`, `version.py` | Small utilities |
 | `build.py` | Builds the exe |
