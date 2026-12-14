@@ -45,8 +45,12 @@ import steamauth  # noqa: E402
 #: installer and that battle reports say who left; 10 added the Armies menu
 #: with its lobby script and saved armies, and that battle reports carry the
 #: game's clock and memory, and took out the sentences about what the program
-#: never does: the terms say what it does.
-TERMS_TEXT = "10"
+#: never does: the terms say what it does; 11 says that the Armies menu has
+#: NTW3 pick the lobby's cards for another date and hour (0.8.9; the wording
+#: of 0.8.8, never released, was that a unit is added without its card), and
+#: that the game's memory is written in a second place, the lobby crash fix
+#: (0.8.14; 11 was edited before any release carried it).
+TERMS_TEXT = "11"
 
 #: What is stored and sent. Includes the client version, so a new build asks
 #: again; see the module docstring.
@@ -76,10 +80,13 @@ WHAT THIS PROGRAM DOES
     of the people you are about to play.
   * It reads the running game's memory to follow what is
     happening: which lobby you are in, when a battle starts, and
-    how that battle ends. It writes to the game's memory in one
-    place: while the game runs, it adds a missing check to the
+    how that battle ends. It writes to the game's memory in two
+    places, while the game runs: it adds a missing check to the
     game's artillery targeting, which stops large battles
-    crashing.
+    crashing; and it changes how the game handles a wrong value
+    passed to it by an interface script, so that one such value
+    no longer breaks that script for the rest of the session,
+    which stops a crash in the lobby.
   * It can repair two known crash bugs by editing files inside
     your Napoleon: Total War installation: a unit pack and the
     sound library mss32.dll. These repairs are required: Redcoatz
@@ -108,14 +115,18 @@ WHAT THIS PROGRAM DOES
   * It adds an Armies menu to the lobby. For that it places a
     script of its own in your Napoleon: Total War data folder,
     beside a copy of NTW3's lobby script taken from your own
-    files. The script runs NTW3's lobby as it is, and lets the
+    files. The script runs NTW3's lobby, and lets the
     Redcoatz panel read the army in your lobby and fill it from a
     list of units: a ready-made army or one you saved. Units are
     added one at a time the way a click adds them, so the lobby's
-    own limits apply, and the units added are those the lobby is
-    offering you. Removing the two files puts everything back as
-    it was; starting Redcoatz with --no-army-hook does that for
-    you.
+    limits on gold, on numbers and on kinds of unit apply. The
+    lobby shows only part of an army list at any hour (some of
+    its corps and generals, which NTW3 picks from your PC's date
+    and time). To have an army's cards on show, the script gives
+    NTW3 another date and hour to make that pick from, for that
+    pick alone; only units whose card is then on show are added.
+    Removing the two files puts everything back as it was;
+    starting Redcoatz with --no-army-hook does that for you.
   * If a battle desynchronises, the game itself writes a log naming
     who lost sync. The client sends that log, so the ladder has a
     record of battles that collapsed. The game writes this file

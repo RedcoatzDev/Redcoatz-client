@@ -334,6 +334,7 @@ def main():
         "--hidden-import", "fixbuffer",
         "--hidden-import", "clientstatus",
         "--hidden-import", "artilleryfix",
+        "--hidden-import", "luahelperfix",
         "--hidden-import", "selfupdate",
         "--hidden-import", "gameprefs",
         "--hidden-import", "singleton",

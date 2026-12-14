@@ -10,6 +10,11 @@
 --   2. It adds the Armies menu's other half: the Redcoatz client can ask what
 --      army is in the lobby and can fill it from a list of unit names.
 --
+-- (A third part, built for 0.8.14 and never released, ran two of NTW3's
+-- lobby functions inside pcall against the lobby crash. The crash turned out
+-- to be in the game's code, not in those functions; luahelperfix.py fixes it
+-- in memory, and NTW3's functions run as NTW3 wrote them.)
+--
 -- The two talk through two text files in %APPDATA%/ntw3ladder: army_cmd.txt
 -- (read here, once a second while the lobby is on screen, then deleted) and
 -- army_out.txt (written here). Without a command file nothing happens.
@@ -17,12 +22,25 @@
 -- The command file holds data only, never code:
 --     <number> state            what is selected, the army, the cards on offer
 --     <number> load             then one unit key per line
--- Anything else is refused whole. A unit is added exactly as a click on its
--- recruit card adds it: the card's own details go to the army box's AddUnit,
--- which applies every limit of the mod (10,000 gold, 31 units, the caps). A
--- unit with no card on screen is not on offer in this lobby and is skipped,
--- so nothing can be loaded that could not be clicked. Nothing is loaded once
--- the player has declared ready.
+-- Anything else is refused whole. A unit is added as a click on its recruit
+-- card adds it: its details go to the army box's AddUnit, which applies every
+-- limit of the mod (10,000 gold, 31 units, the caps on units, generals, guns
+-- and heavy cavalry).
+--
+-- The lobby shows only a draw of an army list at a time: four corps of a
+-- large list and a handful of its generals. NTW3 makes that draw from the
+-- PC's date and hour, so the cards of a saved army are on screen at some
+-- hours and not at others. Before a load this script looks for a date and
+-- hour whose draw has those cards and has NTW3 make its draw as if the PC's
+-- clock read that (see "The clock NTW3's draw reads" below). The draw is
+-- NTW3's own, one a PC's clock produces, and a unit without a card in it is
+-- never added: an army that no draw offers whole loads in part. Windows'
+-- clock is not touched. Nothing is loaded once the player has declared
+-- ready.
+--
+-- (Version 0.8.8, built on 5 December 2026 and never released, added a unit
+-- whether or not it had a card. That left the lobby's four corps unenforced
+-- and was dropped the same day for this.)
 
 -- 1. NTW3's own lobby script, in this script's place and surroundings.
 do
@@ -57,6 +75,10 @@ pcall(function()
   -- change is sent to the other players just as a click's is.
   local STEP = 0.15
   local MAX_KEYS = 40
+  -- Draws looked at in one frame while a date and hour is being found. On the
+  -- largest list (12 corps, 84 combat generals) a hundred take about 14 ms,
+  -- and all of them, when no draw offers the army, about half a second.
+  local LOOKS = 100
 
   -- The lobby's own parts, found the way its script finds them.
   local this = UIComponent(Address)
@@ -111,9 +133,282 @@ pcall(function()
     return nil
   end
 
+  -- The clock NTW3's draw reads.
+  --
+  -- NTW3 picks the corps and generals on show in three functions of
+  -- ui/ntw3ac.luac: ToWFarmycorps and ToWFgenerals for a large list,
+  -- ACgenerals for a single corps. Each shuffles with NTW3.Shuffle
+  -- (ui/ntw3.luac), which seeds the game's random numbers from
+  -- os.date("%d%m") and os.date("%H"). The card list (unit_list.luac) and the
+  -- lobby script reach the three through the module table that
+  -- require("ntw3ac") hands every script, so the functions put there below
+  -- are the ones they call. Each runs NTW3's own, and while a date and hour
+  -- are set for the faction asked about (NTW3AC.RZ_clock) those two
+  -- questions are answered with them for the length of that call. os.date is
+  -- put back before it returns: no other script is shown another time, no
+  -- other army list is drawn differently, and Windows' clock is never touched.
+  --
+  -- The module table outlives a lobby, so what is kept in it is plain data
+  -- and NTW3's own functions, and every lobby starts on the PC's clock.
+  local DRAWS = {"ToWFarmycorps", "ToWFgenerals", "ACgenerals"}
+  local NTW3, NTW3AC
+  pcall(function()
+    local a, b = require("ntw3"), require("ntw3ac")
+    if type(a) ~= "table" or type(b) ~= "table" then
+      return
+    end
+    for _, name in ipairs({"Explode", "GetTOWfromTowFactionID", "GetTOWfromFactionID"}) do
+      if type(rawget(a, name)) ~= "function" then
+        return
+      end
+    end
+    local own = rawget(b, "RZ_own")
+    if type(own) ~= "table" then
+      own = {}
+      for _, name in ipairs(DRAWS) do
+        own[name] = rawget(b, name)
+      end
+    end
+    for _, name in ipairs(DRAWS) do
+      if type(own[name]) ~= "function" then
+        return
+      end
+    end
+    b.RZ_own = own
+    b.RZ_clock = nil
+    for _, name in ipairs(DRAWS) do
+      local draw = own[name]
+      b[name] = function(faction, ...)
+        local clock = b.RZ_clock
+        if clock == nil or clock.faction ~= faction then
+          return draw(faction, ...)
+        end
+        local date = os.date
+        os.date = function(format, time)
+          if time == nil and format == "%d%m" then
+            return clock.day
+          elseif time == nil and format == "%H" then
+            return clock.hour
+          end
+          return date(format, time)
+        end
+        local ok, res = pcall(draw, faction, ...)
+        os.date = date
+        if not ok then
+          error(res, 0)
+        end
+        return res
+      end
+    end
+    NTW3, NTW3AC = a, b
+  end)
+
+  -- Which draw a faction's cards go through, as unit_list.luac decides it
+  -- (SetFaction): "tow" for a large list, four corps and four combat generals
+  -- of them; "corps" for a single corps, one staff general and some of its
+  -- combat generals. Nil where every unit has its card at every hour.
+  local function draw_kind(faction)
+    if NTW3 == nil then
+      return nil
+    end
+    if NTW3.GetTOWfromTowFactionID(faction) ~= nil then
+      return "tow"
+    end
+    if NTW3.GetTOWfromFactionID(faction) ~= nil then
+      return "corps"
+    end
+    return nil
+  end
+
+  -- Have the lobby lay out its cards again, with the call it makes itself
+  -- after every change to the army (ArmyListChanged).
+  local function redraw()
+    local cards = unit_list()
+    if cards == nil or RZ.prefs == nil then
+      return
+    end
+    cards:LuaCall("SetFaction", army_box():LuaCall("CurrentFaction"),
+      (tonumber(RZ.prefs.allowed_funds) or 0) - (tonumber(army_box():LuaCall("SpentFunds")) or 0))
+  end
+
+  -- Every date and hour worth trying for an army list, the PC's own first:
+  -- then the one in force for it, then a year of days from today, each at
+  -- the hours where the draw changes (NTW3.Shuffle: math.floor(hour / 2.8),
+  -- nine blocks a day). False stands for the PC's clock.
+  local MONTH_DAYS = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+  local function clocks(faction)
+    local out = {false}
+    if NTW3AC.RZ_clock ~= nil and NTW3AC.RZ_clock.faction == faction then
+      out[#out + 1] = NTW3AC.RZ_clock
+    end
+    local hours, block = {}, nil
+    for h = 0, 23 do
+      if math.floor(h / 2.8) ~= block then
+        block = math.floor(h / 2.8)
+        hours[#hours + 1] = string.format("%02d", h)
+      end
+    end
+    local today = os.date("%d%m")
+    local day, month = tonumber(string.sub(today, 1, 2)) or 1, tonumber(string.sub(today, 3, 4)) or 1
+    for _ = 1, 366 do
+      for _, hour in ipairs(hours) do
+        out[#out + 1] = {faction = faction, day = string.format("%02d%02d", day, month), hour = hour}
+      end
+      day = day + 1
+      if day > (MONTH_DAYS[month] or 31) then
+        day, month = 1, month % 12 + 1
+      end
+    end
+    return out
+  end
+
+  -- The faction's units as the game lists them, asked the way the lobby's
+  -- card list asks (unit_list.luac, SetFaction). `have` is the number of
+  -- units in the army: with none in it the game lists generals only.
+  local function listed(faction, have)
+    local all = {}
+    for _, category in ipairs({1, 2, 4}) do
+      local units = FrontEnd.RecruitableUnits(faction, RZ.prefs.map.IsNaval, RZ.prefs.era, category,
+        tonumber(RZ.prefs.allowed_funds) or 0, false, have)
+      if type(units) == "table" then
+        for _, u in ipairs(units) do
+          all[#all + 1] = u
+        end
+      end
+    end
+    return all
+  end
+
+  -- What is needed to tell which draws offer an army: the list's generals in
+  -- the game's order (all the draw looks at), and for each unit asked for how
+  -- many of it, whether it is a general and which corps it is of.
+  local function looking(faction, keys)
+    local s = {kind = draw_kind(faction), faction = faction, generals = {}, wants = {}, of = 0,
+      at = 1, best = nil, best_n = -1, tried = 0}
+    local by_key, count = {}, {}
+    for _, u in ipairs(listed(faction, 1)) do
+      by_key[u.Key] = u
+      if u.IsGeneral then
+        s.generals[#s.generals + 1] = u
+      end
+    end
+    for _, key in ipairs(keys) do
+      local u = by_key[key]
+      if u ~= nil then
+        if count[key] == nil then
+          local want = {key = key, n = 0, general = u.IsGeneral == true}
+          if s.kind == "tow" then
+            want.corps = tonumber(NTW3.Explode("_", key)[4])
+          end
+          count[key] = want
+          s.wants[#s.wants + 1] = want
+        end
+        count[key].n = count[key].n + 1
+        s.of = s.of + 1
+      end
+    end
+    -- With an empty army the lobby draws from the generals alone. The same
+    -- generals in the same order make the same draw; if the game ever lists
+    -- them otherwise, the answer says so.
+    local alone, same = listed(faction, 0), true
+    local n = 0
+    for _, u in ipairs(alone) do
+      if u.IsGeneral then
+        n = n + 1
+        if s.generals[n] == nil or s.generals[n].Key ~= u.Key then
+          same = false
+        end
+      end
+    end
+    s.same = same and n == #s.generals
+    s.clocks = clocks(faction)
+    return s
+  end
+
+  -- How many of the units asked for have a card under the clock now set:
+  -- NTW3's own functions, called as unit_list.luac calls them. Nothing when
+  -- no general among them has one, for the lobby wants a general first.
+  local function offered(s)
+    local corps, gens
+    if s.kind == "tow" then
+      corps = NTW3AC.ToWFarmycorps(s.faction, s.generals)
+      gens = NTW3AC.ToWFgenerals(s.faction, s.generals, corps)
+    else
+      gens = NTW3AC.ACgenerals(s.faction, s.generals)
+    end
+    local n, led = 0, false
+    for _, want in ipairs(s.wants) do
+      local has = true
+      if corps ~= nil then
+        has = false
+        for _, id in ipairs(corps) do
+          if want.corps ~= nil and tonumber(id) == want.corps then
+            has = true
+            break
+          end
+        end
+      end
+      if has and want.general then
+        has = false
+        for _, key in ipairs(gens) do
+          if key == want.key then
+            has = true
+            break
+          end
+        end
+        led = led or has
+      end
+      if has then
+        n = n + want.n
+      end
+    end
+    return led and n or 0
+  end
+
+  -- Find the date and hour for a load, a few hundred draws a frame. True
+  -- once it is set: the first whose draw has a card for every unit asked
+  -- for, or failing that the one with the most. Whatever happens in here the
+  -- clock in force is the one left in force.
+  local function choose(job)
+    if job.look == nil then
+      job.look = looking(job.faction, job.keys)
+    end
+    local s = job.look
+    local keep = NTW3AC.RZ_clock
+    local found = nil
+    local ok, err = pcall(function()
+      local last = math.min(#s.clocks, s.at + LOOKS - 1)
+      for i = s.at, last do
+        local clock = s.clocks[i] or nil
+        NTW3AC.RZ_clock = clock
+        local n = offered(s)
+        s.tried = s.tried + 1
+        if n > s.best_n then
+          s.best, s.best_n = clock, n
+        end
+        if n >= s.of then
+          found = true
+          break
+        end
+      end
+      s.at = last + 1
+    end)
+    NTW3AC.RZ_clock = keep
+    if not ok then
+      error(err, 0)
+    end
+    if not found and s.at <= #s.clocks then
+      return false
+    end
+    NTW3AC.RZ_clock = s.best
+    job.drawn = math.max(s.best_n, 0) .. "\t" .. #job.keys .. "\t" .. s.tried .. "\t" ..
+      (s.same and "same" or "differs")
+    return true
+  end
+
   -- The lobby as it stands: faction, money, the army in order, and (when
   -- asked) every recruit card on screen.
-  local function report(id, status, offers, results)
+  local function report(id, status, offers, results, drawn)
     local out = {"redcoatz-army\t1", "id\t" .. tostring(id), "status\t" .. status}
     local ok, err = pcall(function()
       local why = blocked()
@@ -122,6 +417,12 @@ pcall(function()
       end
       if RZ.prefs == nil then
         return
+      end
+      -- The date (day, month) and hour an army list's draw is made for, when
+      -- it is not the PC's.
+      if NTW3AC ~= nil and NTW3AC.RZ_clock ~= nil then
+        local clock = NTW3AC.RZ_clock
+        out[#out + 1] = "clock\t" .. clean(clock.day) .. "\t" .. clean(clock.hour) .. "\t" .. clean(clock.faction)
       end
       out[#out + 1] = "faction\t" .. clean(army_box():LuaCall("CurrentFaction"))
       out[#out + 1] = "funds\t" .. clean(RZ.prefs.allowed_funds)
@@ -151,6 +452,12 @@ pcall(function()
     end
     for _, r in ipairs(results or {}) do
       out[#out + 1] = "result\t" .. r
+    end
+    -- How the draw was chosen: units of those asked for that it has a card
+    -- for, units asked for, draws looked at, and whether the game lists the
+    -- generals in one order with and without an army.
+    if drawn ~= nil then
+      out[#out + 1] = "drawn\t" .. drawn
     end
     write(out, id)
   end
@@ -197,12 +504,15 @@ pcall(function()
   end
 
   -- Add one unit the way a click on its card does. Says what became of it.
+  -- A unit with no card on screen is not added, whatever the reason: not in
+  -- the draw, not of this list, or kept back by the lobby because its
+  -- commander is in the army.
   local function add(key)
+    local d = nil
     local address = unit_list():Find("entry_" .. key, false)
-    if address == nil then
-      return "not on offer"
+    if address ~= nil then
+      d = UIComponent(address):GlobalExists("UnitDetails")
     end
-    local d = UIComponent(address):GlobalExists("UnitDetails")
     if d == nil then
       return "not on offer"
     end
@@ -217,7 +527,8 @@ pcall(function()
     return "refused by the lobby's limits"
   end
 
-  -- One step of a load: the first empties the army, each one after adds a unit.
+  -- One step of a load: the first ones choose the draw, the next empties the
+  -- army, each one after adds a unit.
   local function step(job)
     local why = blocked()
     if why == nil and army_box():LuaCall("CurrentFaction") ~= job.faction then
@@ -226,12 +537,28 @@ pcall(function()
     if why ~= nil then
       RZ.job = nil
       job.results[#job.results + 1] = "stopped\t" .. why
-      report(job.id, "stopped", false, job.results)
+      report(job.id, "stopped", false, job.results, job.drawn)
       return
     end
     if job.i == 0 then
+      if job.draw then
+        -- The draw first. If that goes wrong the load goes on with the cards
+        -- as they are, and the answer says what went wrong.
+        local ok, done = pcall(choose, job)
+        if ok and not done then
+          job.at = os.clock()       -- more to look at, next frame
+          return
+        end
+        if not ok then
+          job.drawn = "error\t" .. clean(done)
+        end
+        job.draw = false
+      end
       -- Empty, through the function the lobby's own reset and Load button use.
       SetCost(army_box():LuaCall("SetSetup", {Faction = job.faction, Units = {}, Ships = {}}, true))
+      -- And the cards laid out for the draw chosen, whether or not emptying
+      -- an army that was empty already made the lobby do it.
+      redraw()
       job.i = 1
       return
     end
@@ -239,16 +566,20 @@ pcall(function()
       local key = job.keys[job.i]
       local res = add(key)
       job.results[#job.results + 1] = key .. "\t" .. res
-      if res ~= "added" and res ~= "not on offer" then
+      -- Whatever did not go in is tried once more at the end. A unit with
+      -- no card may have one by then: an army with no general in it is
+      -- shown generals only.
+      if res ~= "added" then
         job.refused[#job.refused + 1] = {at = #job.results, key = key}
       end
       job.i = job.i + 1
       if job.i <= #job.keys then
         return
       end
-      -- Once more for the units the lobby refused: on a corps list a brigade
+      -- Once more for the units left out: on a corps list a brigade
       -- completed later lowers the price, and a unit that did not fit then
-      -- may fit now. One more try each, never a third.
+      -- may fit now; and a general may have come in since. One more try
+      -- each, never a third.
       job.again = 1
     end
     local r = job.refused[job.again]
@@ -260,7 +591,7 @@ pcall(function()
       return
     end
     RZ.job = nil
-    report(job.id, "done", false, job.results)
+    report(job.id, "done", false, job.results, job.drawn)
   end
 
   local function handle(cmd, now)
@@ -273,8 +604,9 @@ pcall(function()
       if why ~= nil then
         report(cmd.id, "stopped", false, {"stopped\t" .. why})
       else
+        local faction = army_box():LuaCall("CurrentFaction")
         RZ.job = {id = cmd.id, keys = cmd.keys, i = 0, results = {}, refused = {}, at = now,
-          faction = army_box():LuaCall("CurrentFaction")}
+          faction = faction, draw = draw_kind(faction) ~= nil}
       end
     end
   end
@@ -316,8 +648,9 @@ pcall(function()
   local lobby_OnUpdate = OnUpdate
   local lobby_OnPlayerReadyChanged = OnPlayerReadyChanged
   local lobby_OnStartCountDown = OnStartCountDown
+  local lobby_OnPlayerFactionChanged = OnPlayerFactionChanged
   if lobby_Initialise == nil or lobby_OnUpdate == nil or lobby_OnPlayerReadyChanged == nil
-      or lobby_OnStartCountDown == nil then
+      or lobby_OnStartCountDown == nil or lobby_OnPlayerFactionChanged == nil then
     -- Not the lobby script this was written for: leave it entirely alone.
     return
   end
@@ -336,6 +669,19 @@ pcall(function()
         RZ.ready = ready == true
       end
     end)
+  end
+  function OnPlayerFactionChanged(slot, faction)
+    -- The one place ours comes first. The player's own move to another army
+    -- list ends the clock chosen for the old one, before the lobby picks the
+    -- new list's first general from its draw: the lobby starts that army
+    -- afresh, so nothing of the old draw stays in it.
+    pcall(function()
+      local clock = NTW3AC ~= nil and NTW3AC.RZ_clock or nil
+      if clock ~= nil and clock.faction ~= faction and slot == mp_interface:LocalPlayerSlot() then
+        NTW3AC.RZ_clock = nil
+      end
+    end)
+    return lobby_OnPlayerFactionChanged(slot, faction)
   end
   function OnStartCountDown(seconds_remaining)
     lobby_OnStartCountDown(seconds_remaining)
