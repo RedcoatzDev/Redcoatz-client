@@ -72,16 +72,50 @@ def steam_ids(state):
     return ids
 
 
+def open_shared(path):
+    """Open a file for reading without standing in its owner's way.
+
+    Python's open() lets others read and write the file meanwhile, but not
+    delete or replace it. ChatValentin deletes its state files as it goes,
+    and a delete that lands while we are reading made it stop with "The
+    process cannot access the file because it is being used by another
+    process: 'pl2lbinfo.txt'" (seen 25 October and 8 December 2026). On
+    Windows the file is opened with delete sharing too.
+    """
+    if os.name != "nt":
+        return open(path, "rb")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = k32.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    GENERIC_READ, SHARE_ALL, OPEN_EXISTING = 0x80000000, 0x7, 3
+    h = create(path, GENERIC_READ, SHARE_ALL, None, OPEN_EXISTING, 0x80, None)
+    if h is None or h == ctypes.c_void_p(-1).value:
+        err = ctypes.get_last_error()
+        raise OSError(err, ctypes.FormatError(err).strip(), path)
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_RDONLY)
+    except OSError:
+        k32.CloseHandle(wintypes.HANDLE(h))
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def read_state(directory=DEFAULT_DIR):
     """Read each state file in the ChatValentin folder; returns {name: contents}, skipping missing ones."""
     out = {}
     for name in STATE_FILES:
         p = os.path.join(directory, name)
         try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                out[name] = f.read()
+            with open_shared(p) as f:
+                text = f.read().decode("utf-8", errors="replace")
         except OSError:
             continue
+        out[name] = text.replace("\r\n", "\n").replace("\r", "\n")
     return out
 
 
