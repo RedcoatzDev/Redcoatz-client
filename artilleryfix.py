@@ -35,7 +35,7 @@ automatically, and only when the game's UI table shows no battle on screen
 (main menu or lobby); the sites run during battles, and rewriting code a
 thread is executing would crash the game. There is no prompt per launch; the
 terms the player agrees to on first run (consent.py) state that the game's
-memory is written in this one place.
+memory is written in two places: here and luahelperfix.py.
 """
 
 import argparse
