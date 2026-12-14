@@ -45,8 +45,10 @@ import steamauth  # noqa: E402
 #: installer and that battle reports say who left; 10 added the Armies menu
 #: with its lobby script and saved armies, and that battle reports carry the
 #: game's clock and memory, and took out the sentences about what the program
-#: never does: the terms say what it does.
-TERMS_TEXT = "10"
+#: never does: the terms say what it does; 11 says that the Armies menu has
+#: NTW3 pick the lobby's cards for another date and hour (0.8.9; the wording
+#: of 0.8.8, never released, was that a unit is added without its card).
+TERMS_TEXT = "11"
 
 #: What is stored and sent. Includes the client version, so a new build asks
 #: again; see the module docstring.
@@ -112,10 +114,14 @@ WHAT THIS PROGRAM DOES
     Redcoatz panel read the army in your lobby and fill it from a
     list of units: a ready-made army or one you saved. Units are
     added one at a time the way a click adds them, so the lobby's
-    own limits apply, and the units added are those the lobby is
-    offering you. Removing the two files puts everything back as
-    it was; starting Redcoatz with --no-army-hook does that for
-    you.
+    limits on gold, on numbers and on kinds of unit apply. The
+    lobby shows only part of an army list at any hour (some of
+    its corps and generals, which NTW3 picks from your PC's date
+    and time). To have an army's cards on show, the script gives
+    NTW3 another date and hour to make that pick from, for that
+    pick alone; only units whose card is then on show are added.
+    Removing the two files puts everything back as it was;
+    starting Redcoatz with --no-army-hook does that for you.
   * If a battle desynchronises, the game itself writes a log naming
     who lost sync. The client sends that log, so the ladder has a
     record of battles that collapsed. The game writes this file

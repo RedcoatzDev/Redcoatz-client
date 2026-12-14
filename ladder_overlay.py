@@ -295,6 +295,9 @@ SEATS = 8
 # Sized for nine rows: the eight seats plus one reserved for the map line, so
 # a full lobby never hides the map.
 BASE_W, BASE_H = 371, 303
+# One row more while the lobby's odds are shown: the lower side's line needs
+# a row of its own, and a full lobby with its map line has none to spare.
+ODDS_ROW = 23
 
 # Collapsed, the panel is a small square badge: it only needs to say "still
 # running, still watching".
@@ -2280,6 +2283,10 @@ class Overlay:
         # {name: (alliance, position)} for the lobby on screen, empty when the
         # seats could not be read.
         self.seats = {}
+        # What the ladder expects of the battle this lobby would be, and what
+        # it would do to each rating, as the server worked it out (lobby_odds):
+        # two sides, or None when it sent none. A line under each side.
+        self.odds = None
         # The local player's name, as the game knows it. Sent by the Poller.
         self.me = ""
         self.ai = []
@@ -2306,8 +2313,8 @@ class Overlay:
         # now showing over the collapsed badge: [(name, shown until)].
         self.left = {}
         self._notices = []
-        # The last lobby the server described: (players, seats, ai). Shown
-        # for the length of the battle that follows it.
+        # The last lobby the server described: (players, seats, ai, odds).
+        # Shown for the length of the battle that follows it.
         self._battle_roster = None
         self.watcher = None
         self._stopping = False
@@ -2408,6 +2415,7 @@ class Overlay:
             self.players[1]["redcoatz"]["version"] = VERSION
             self.players[0]["redcoatz"]["version"] = VERSION
             self.seats = DEMO_SEATS
+            self.odds = lobby_odds(DEMO_ODDS)
             self.status = "demo data"
             self.draw()
         else:
@@ -2653,6 +2661,7 @@ class Overlay:
             self.players, self.seats, self.ai = (
                 list(self._battle_roster[0]), dict(self._battle_roster[1]),
                 list(self._battle_roster[2]))
+            self.odds = self._battle_roster[3]
             self.scope = "lobby"
 
         # Into a battle: say so, then get out of the way. A panel that
@@ -3304,9 +3313,11 @@ class Overlay:
                                        payload.get("seats") or {})
                     self.ai = payload.get("ai") or []
                     self.scope = payload.get("scope", "global")
+                    self.odds = lobby_odds(payload.get("odds")) if lobby else None
                     if lobby:
                         self._battle_roster = (list(self.players),
-                                               dict(self.seats), list(self.ai))
+                                               dict(self.seats), list(self.ai),
+                                               self.odds)
                 elif kind == "fault":
                     self.lobby_fault = payload
                 elif kind == "seats":
@@ -3340,8 +3351,50 @@ class Overlay:
 
     # ---- drawing -----------------------------------------------------------
 
+    def _gap_at(self):
+        """(row, alliance): the row at which the second alliance begins and
+        the alliance drawn first, or (None, None) when the seats are not known
+        or everybody is on one side."""
+        players = self.players
+        if not self.seats or not players:
+            return None, None
+        first = self.seats.get(str(players[0].get("name")), (0, 0))[0]
+        gap_at = next((i for i, p in enumerate(players)
+                       if self.seats.get(str(p.get("name")), (first, 0))[0] != first), None)
+        return gap_at, (first if gap_at is not None else None)
+
+    def _odds_sides(self):
+        """The odds to draw, upper side then lower, or None: there are odds
+        and two sides on the panel to put them under."""
+        gap_at, first = self._gap_at()
+        if gap_at is None or not self.odds:
+            return None
+        sides = {o["team"]: o for o in self.odds}
+        if first not in sides or 1 - first not in sides:
+            return None
+        return sides[first], sides[1 - first]
+
+    def _fit_height(self):
+        """A row taller while the lobby's odds are shown, and back after."""
+        want = int((BASE_H + (ODDS_ROW if self._odds_sides() else 0)) * self.s)
+        if want == self.h:
+            return
+        self.h = want
+        if self.collapsed:
+            return
+        self.canvas.config(width=self.w, height=self.h)
+        self.root.geometry(f"{self.w}x{self.h}")
+        # Applied now, as when the panel unfolds (see toggle).
+        try:
+            self.root.update_idletasks()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
     def draw(self):
         """Redraw the whole canvas."""
+        self._fit_height()
         self._draw_panel()
         # A name field with no menu to sit in (the panel folded away, the
         # menu closed) is dropped, and the keyboard goes back to the game.
@@ -3467,22 +3520,24 @@ class Overlay:
 
         # Where the two alliances part, if the seats were readable: one side,
         # a gap, the other side, as the lobby shows it.
-        gap_at = None
-        if self.seats and players:
-            first = self.seats.get(str(players[0].get("name")),
-                                   (0, 0))[0]
-            gap_at = next(
-                (i for i, p in enumerate(players)
-                 if self.seats.get(str(p.get("name")), (first, 0))[0] != first),
-                None)
+        gap_at, _first = self._gap_at()
+        # The lobby's odds, a line under each side: the upper side's in the
+        # gap, the lower side's in a row of its own after its last player.
+        odds = self._odds_sides()
 
         # Every row's baseline. The gap is a whole row, so the stripes below
         # it keep their rhythm.
         rows_y, yy = [], y
-        for k in range(SEATS + (1 if gap_at is not None else 0)):
+        for k in range(SEATS + (1 if gap_at is not None else 0) + (1 if odds else 0)):
             rows_y.append(yy)
             yy += row_h
+        gap_y = low_y = None
+        if odds:
+            at = len(players[:max_rows]) + 1
+            low_y = rows_y[at]
+            rows_y = rows_y[:at] + rows_y[at + 1:]
         if gap_at is not None:
+            gap_y = rows_y[gap_at]
             rows_y = rows_y[:gap_at] + rows_y[gap_at + 1:]
 
         # Stripe the whole field, as the game's seat lists do.
@@ -3492,6 +3547,11 @@ class Overlay:
                                fill=(ROW_A if k % 2 == 0 else ROW_B),
                                outline="")
 
+        # What the ladder expects of this battle, under each side.
+        if odds:
+            self._draw_odds(c, left + int(14 * s), gap_y, odds[0], s)
+            self._draw_odds(c, left + int(14 * s), low_y, odds[1], s)
+
         if not players and not self.ai:
             c.create_text(w // 2, y + int(30 * s),
                           text="waiting for the server..." if not self.demo else "no players yet",
@@ -3499,9 +3559,8 @@ class Overlay:
         for i, p in enumerate(players[:max_rows]):
             y = rows_y[i] if i < len(rows_y) else y + row_h
             rank = p.get("rank", i + 1)
+            # Cut below to the room the row has, never by a count of letters.
             name = str(p.get("name", "?"))
-            if len(name) > 18:
-                name = name[:17] + "…"
             wins, losses = p.get("wins", 0), p.get("losses", 0)
             draws = p.get("draws", 0)
 
@@ -3521,9 +3580,9 @@ class Overlay:
                 # them: set in from the others by that much.
                 c.create_text(nx, y, anchor="w", text="left game",
                               fill=LOSS, font=self.f_row)
-                c.create_text(nx + self.f_row.measure("left game") + int(8 * s),
-                              y, anchor="w", text=shown_name(name), fill=DIM,
-                              font=self.f_row)
+                gx = nx + self.f_row.measure("left game") + int(8 * s)
+                self._draw_name(c, gx, y, s, shown_name(name), right - gx, DIM,
+                                ROW_A if i % 2 == 0 else ROW_B)
                 continue
 
             # The red coat: this player runs Redcoatz, filled when every crash
@@ -3544,13 +3603,25 @@ class Overlay:
                                  coat_text(badge))
                 nx += int(21 * s)
 
-            label = shown_name(name)
-            c.create_text(nx, y, anchor="w", text=label,
-                          fill=TEXT if label == name else DIM, font=self.f_row)
+            # The name, in the room between the badge and the rating, less
+            # what the host's word needs after it. On 7 December 2026 a host
+            # with a long name had the word pushed under the rating, where
+            # the pointer could not reach it and the host's record could not
+            # be read. A name that is cut shows whole on hover.
+            host = p.get("host")
+            hosting = isinstance(host, dict) and not self._has_left(p)
+            rating_left = (right - int(112 * s)
+                           - self.f_row.measure(str(p.get("rating", "-"))))
+            room = rating_left - int(8 * s) - nx
+            if hosting:
+                room -= int(10 * s) + (int(38 * s) if host.get("mark")
+                                       else self.f_small.measure("host") + int(4 * s))
+            full = shown_name(name)
+            label = self._draw_name(c, nx, y, s, full, room,
+                                    TEXT if full == name else DIM, band)
             # The host: the word, and on hover what became of the battles
             # they hosted. A lamp too if the server ever sends a mark.
-            host = p.get("host")
-            if isinstance(host, dict) and not self._has_left(p):
+            if hosting:
                 lx = nx + self.f_row.measure(label) + int(10 * s)
                 if host.get("mark"):
                     def lamp(lx=lx, y=y, mark=host["mark"]):
@@ -3601,6 +3672,9 @@ class Overlay:
         y = (rows_y[min(len(players[:max_rows]), len(rows_y) - 1)]
              if rows_y else y)
         y += row_h
+        # Never on the lower side's odds.
+        if low_y is not None and y <= low_y:
+            y = low_y + row_h
 
         # AI seats last, dimmed and unranked.
         for name in self.ai[:max(0, max_rows - len(players))]:
@@ -3894,9 +3968,8 @@ class Overlay:
                         lists = armies.fetch(self.server, lobby["faction"])
                     finally:
                         # Five ready-made armies: the faction's defaults from
-                        # real battles, fitted to the cards on offer right
-                        # now, then made-up ones. Without the server, the
-                        # made-up ones alone.
+                        # real battles as they were fielded, then made-up
+                        # ones. Without the server, the made-up ones alone.
                         builds = armies.prebuilt(lists["defaults"], lobby["offers"],
                                                  lobby["faction"], lobby["funds"], lobby["limit"])
             except Exception as e:           # noqa: BLE001
@@ -4004,8 +4077,9 @@ class Overlay:
     def _armies_rows(self):
         """(heading, [(label, action or None, colour)]) for the saved-armies menu.
 
-        Ready-made builds first, made from what the lobby offers now so each
-        loads whole; then the saved armies, with how much of each is on offer.
+        Ready-made builds first, then the saved armies. Each can be loaded
+        at any hour: the hook has the lobby make the draw that shows the
+        army's cards.
         """
         st = self._armies
         if self._naming:
@@ -4035,14 +4109,11 @@ class Overlay:
                 if shown >= ARMY_ROWS:
                     break
                 units = a.get("units") or []
-                n, gold = armies.on_offer(units, lobby["offers"])
-                name = str(a.get("name") or "")
-                if len(name) > 22:
-                    name = name[:21] + "…"
-                if not mine and a.get("owner"):
-                    name += " (" + str(a["owner"])[:12] + ")"
-                label = f"{name}   {gold:,} gold   {n}/{len(units)}"
-                usable = n > 0 and not blocked
+                gold = a.get("gold")
+                who = " (" + str(a["owner"])[:12] + ")" if not mine and a.get("owner") else ""
+                price = f"{gold:,} gold   " if isinstance(gold, int) and gold > 0 else ""
+                label = self._army_label(str(a.get("name") or ""), f"{who}   {price}{len(units)} units")
+                usable = bool(units) and not blocked
                 rows.append((label, (lambda a=a: self._army_load(a)) if usable else None,
                              TEXT if usable else DIM))
                 shown += 1
@@ -4055,9 +4126,24 @@ class Overlay:
                      self._army_site, TEXT))
         if st["note"]:
             # Kept to the panel's width: a server's refusal can run long.
-            note = st["note"] if len(st["note"]) <= 58 else st["note"][:57] + "…"
-            rows.append((note, None, WIN))
+            rows.append((self._army_label(st["note"], "", most=200), None, WIN))
         return st["label"] or lobby["faction"] or "Armies", rows
+
+    def _army_label(self, name, tail, most=22):
+        """A row of the armies menu cut to the panel's width: `name` gives way, `tail` stays.
+
+        The menu is as wide as its widest row and hangs from the panel's
+        right edge, so one row too long pushed every row off the left edge:
+        on 5 December 2026 a saved army named "8. Desaix / Nil test2", with
+        its owner, price and size, did exactly that.
+        """
+        room = self.w - int(32 * self.s)
+        f = self.f_small
+        if len(name) > most:
+            name = name[:most - 1] + "…"
+        while len(name) > 4 and f.measure(name + tail) > room:
+            name = name[:-2].rstrip("… ") + "…"
+        return name + tail
 
     def _draw_armies_menu(self, c, w, hdr, s):
         """The saved-armies menu, on the canvas like the account menu."""
@@ -4233,6 +4319,58 @@ class Overlay:
             c.create_line(cx + tx * s, cy + 4 * s, cx + tx * s, cy + 6 * s,
                           fill=SKULL_HOLE, width=max(1, 0.6 * s))
 
+    def _fit_text(self, text, room, font):
+        """`text`, or its beginning and an ellipsis, in at most `room` pixels."""
+        if font.measure(text) <= room:
+            return text
+        cut = text
+        while len(cut) > 1 and font.measure(cut.rstrip() + "…") > room:
+            cut = cut[:-1]
+        return cut.rstrip() + "…"
+
+    def _draw_name(self, c, x, y, s, name, room, colour, band):
+        """A player's name at (x, y) in at most `room` pixels. Returns what
+        was drawn: the name, or its beginning and an ellipsis, and then the
+        whole name is the row's hover text."""
+        label = self._fit_text(name, room, self.f_row)
+
+        def draw():
+            c.create_text(x, y, anchor="w", text=label, fill=colour, font=self.f_row)
+        if label == name:
+            draw()
+        else:
+            width = self.f_row.measure(label)
+            self._tip_region(c, x + width // 2, y, s, band, draw, name,
+                             half_w=width / 2 / s + 1)
+        return label
+
+    def _draw_odds(self, c, x0, y, side, s):
+        """One side's stake, in the row under it: "Coalition odds: 64%   win
+        +9   lose \u221215".
+
+        Its chance of winning, then what a win and a loss would do to a
+        player's rating. Everybody on a side with the same K moves alike; a
+        player in their first battles moves further, so the figures are the
+        viewer's own on the viewer's side and the side's most common pair
+        elsewhere, and the hover text names whoever differs.
+        """
+        me = str(self.me) if self.me else None
+        win, loss = side["win"], side["loss"]
+        for p in side["players"]:
+            if me is not None and p["name"] == me:
+                win, loss = p["win"], p["loss"]
+        parts = [(f"{side['side']} odds: ", DIM), (side["pct"], TEXT), ("   win ", DIM),
+                 (signed(win), WIN), ("   lose ", DIM), (signed(loss), LOSS)]
+        width = sum(self.f_small.measure(t) for t, _ in parts)
+
+        def draw():
+            x = x0
+            for text, colour in parts:
+                c.create_text(x, y, anchor="w", text=text, fill=colour, font=self.f_small)
+                x += self.f_small.measure(text)
+        self._tip_region(c, x0 + width // 2, y, s, BODY, draw, odds_text(side),
+                         half_w=width / 2 / s + 3)
+
     def _tip_region(self, c, cx, cy, s, band, draw, text, half_w=9):
         """Draw an icon with hover text.
 
@@ -4401,6 +4539,56 @@ class Overlay:
         c.create_text(w // 2, h // 2, text="★", fill=GOLD, font=star)
 
 
+def lobby_odds(doc):
+    """The server's odds for a lobby, checked: two sides, or None.
+
+    [{"team", "side", "rating", "chance", "win", "loss",
+      "players": [{"name", "win", "loss"}]}]: each side's name (the lobby's
+    first alliance is the Coalition, its second the Imperial side), its team
+    rating and chance of winning in percent, what a win and a loss would do
+    to a player's rating (the pair most of the side shares), and every
+    player's own pair. Anything not shaped like that is dropped whole: a
+    figure the panel cannot stand behind is not drawn.
+    """
+    try:
+        sides = [{"team": int(o["team"]),
+                  "side": str(o.get("side") or ("Coalition", "Imperial")[int(o["team"]) % 2])[:12],
+                  "rating": int(o["rating"]), "chance": float(o["chance"]),
+                  "win": int(o["win"]), "loss": int(o["loss"]),
+                  "players": [{"name": str(p["name"]), "win": int(p["win"]), "loss": int(p["loss"])}
+                              for p in o.get("players") or []]}
+                 for o in doc]
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None
+    if len(sides) != 2 or {o["team"] for o in sides} != {0, 1}:
+        return None
+    # The chances as shown, "pct": whole percents that make a hundred between
+    # them (62.5 and 37.5 are 63% and 37%, not 63% and 38%), and never 0% or
+    # 100%, because either side can win.
+    first = sides[0]
+    n = int(first["chance"] + 0.5)
+    for o in sides:
+        m = n if o is first else 100 - n
+        o["pct"] = "<1%" if m <= 0 else ">99%" if m >= 100 else "%d%%" % m
+    return sides
+
+
+def signed(n):
+    """+9, or 15 with a real minus sign before it."""
+    return ("+%d" % n) if n >= 0 else ("\u2212%d" % -n)
+
+
+def odds_text(side):
+    """The hover text for one side's odds: the figures in words, and the
+    players whose own figures differ from the side's."""
+    lines = ["%s: %s to win. Team rating %d." % (side["side"], side["pct"], side["rating"]),
+             "Rating: %s for a win, %s for a loss." % (signed(side["win"]), signed(side["loss"]))]
+    for p in side["players"]:
+        if (p["win"], p["loss"]) != (side["win"], side["loss"]):
+            lines.append("%s: %s / %s" % (shown_name(p["name"]), signed(p["win"]), signed(p["loss"])))
+    return "\n".join(lines)
+
+
 def skull_text(skull):
     """What the skull means, from the server's badge: battles and worst army."""
     lines = ["Confirmed cheater."]
@@ -4473,6 +4661,17 @@ DEMO_PLAYERS = [
      "games": 25, "finished": 15},
 ]
 DEMO_SEATS = {p["name"]: (0 if i < 4 else 1, i % 4) for i, p in enumerate(DEMO_PLAYERS)}
+# What the server's rule makes of that lobby with eight seasoned players:
+# 35 points change hands if the Coalition wins, 61 if the Imperial side does,
+# shared in whole points, so what one side gains the other loses.
+DEMO_ODDS = [
+    {"team": 0, "side": "Coalition", "rating": 1314, "chance": 63.8, "win": 9, "loss": -15, "players": [
+        {"name": "jojo_mcbean", "win": 9, "loss": -16}, {"name": "The Shizzle", "win": 9, "loss": -15},
+        {"name": "CombatWombat", "win": 9, "loss": -15}, {"name": "Imperator", "win": 8, "loss": -15}]},
+    {"team": 1, "side": "Imperial", "rating": 1215, "chance": 36.2, "win": 15, "loss": -9, "players": [
+        {"name": "Phantom", "win": 16, "loss": -9}, {"name": "[BNR] My Clanker", "win": 15, "loss": -9},
+        {"name": "Rommel", "win": 15, "loss": -9}, {"name": "Lord Farquaad", "win": 15, "loss": -8}]},
+]
 DEMO_RECENT = {
     "jojo_mcbean": [1, 1, 1, 1, 1], "The Shizzle": [1, 1, 0, 1, 1],
     "CombatWombat": [1, 0, 1, 1, 1], "Imperator": [1, 1, 1, 1, 0],

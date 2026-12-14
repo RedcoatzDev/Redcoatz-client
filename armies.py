@@ -13,10 +13,13 @@ and this module talk through two text files in %APPDATA%/ntw3ladder:
                    recruit cards on offer, and what became of each unit.
 
 A unit is added the way a click on its recruit card adds it, so every limit
-of the mod applies (10,000 gold, 31 units, the caps) and a unit the lobby is
-not offering is left out. On a TOW list with more than four corps the mod
-offers four at a time, chosen by the PC's date and hour, so a saved army is
-not always wholly on offer: `on_offer` says how much of one is.
+of the mod applies (10,000 gold, 31 units, the caps). The lobby shows only a
+draw of an army list at a time (four corps of a large list, a handful of its
+generals), which NTW3 makes from the PC's date and hour. Since 0.8.9 the hook
+looks, before a load, for a date and hour whose draw shows the army's cards
+and has NTW3 make its draw for that; the PC's clock stays as it is. Only a
+unit with a card is added, so an army that no draw offers whole loads in
+part, and nothing here has to work out what is on offer.
 
 This module installs nothing: armyhook.py puts the hook in the game folder
 before the game starts. Without it `hook_installed` is False and the panel
@@ -75,13 +78,14 @@ def parse(text, want_id):
 
     Keys: status, blocked, faction, funds, spent, limit, army (list of dicts
     in army order), offers (key -> dict), results (list of (key, outcome)),
-    error.
+    error, clock (the "ddmm" and "hh" the lobby's draw is made for, or None
+    when it is made by the PC's clock).
     """
     lines = [l.split("\t") for l in text.splitlines() if l]
     if not lines or lines[0][0] != "redcoatz-army" or lines[-1] != ["end", str(want_id)]:
         return None
     doc = {"status": "", "blocked": "", "faction": "", "funds": 0, "spent": 0, "limit": 0,
-           "army": [], "offers": {}, "results": [], "error": ""}
+           "army": [], "offers": {}, "results": [], "error": "", "clock": None}
 
     def num(s):
         try:
@@ -102,7 +106,24 @@ def parse(text, want_id):
                                       "cap": num(rest[4]), "open": rest[5] == "1", "name": rest[6]}
         elif kind == "result" and len(rest) >= 2:
             doc["results"].append((rest[0], rest[1]))
+        elif kind == "clock" and len(rest) >= 2:
+            doc["clock"] = (rest[0], rest[1])
     return doc
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def clock_label(clock):
+    """("1403", "14") as "14 Mar 14:00"; "" for none or anything else."""
+    try:
+        day, hour = clock
+        d, m, h = int(day[:2]), int(day[2:4]), int(hour)
+        if len(day) != 4 or not (1 <= d <= 31 and 1 <= m <= 12 and 0 <= h <= 23):
+            return ""
+        return "%d %s %02d:00" % (d, _MONTHS[m - 1], h)
+    except (TypeError, ValueError):
+        return ""
 
 
 _last_id = 0
@@ -155,25 +176,6 @@ def ask(verb, keys=(), wait=None, sleep=time.sleep):
     except OSError:
         pass
     return None
-
-
-def on_offer(units, offers):
-    """(how many of `units` the lobby offers now, their gold) for a saved army.
-
-    A unit listed twice counts twice only if its cap allows two.
-    """
-    n = gold = 0
-    taken = {}
-    for k in units:
-        o = offers.get(k)
-        if o is None:
-            continue
-        taken[k] = taken.get(k, 0) + 1
-        if o["cap"] and taken[k] > o["cap"]:
-            continue
-        n += 1
-        gold += o["cost"]
-    return n, gold
 
 
 #: The mod's limits a built army must respect (ntw3.lua, army_box.lua): gold,
@@ -312,184 +314,33 @@ def _build(offers, faction, budget, limit, slots):
     return ([general] if general else []) + [pools[g][i][1] for g, i in chosen], total
 
 
-def tag_group(key):
-    """A unit's group from its key alone, for one the lobby is not offering: "staff", a group, or "".
-
-    A regiment under a named commander counts as its regiment's kind, which
-    is how the lobby's caps count it.
-    """
-    k = key.lower()
-    if "_gen_staff_" in k:
-        return "staff"
-    for tag, group in GROUP_OF.items():
-        if "_" + tag in k:
-            return group
-    return ""
-
-
-def fighting(offer):
-    """Is this card a combat general: a regiment under a named commander?
-
-    The mod's own test: a general who is not a staff general (16 or 61 men at
-    half size).
-    """
-    return offer["class"] == "General" and offer["men"] not in (32, 122)
-
-
-def regiment(key):
-    """The key of the regiment a combat general leads; a plain unit's own key."""
-    return re.sub(r"_com_\d+$", "", key)
-
-
-def fit(army, offers, faction, funds, limit=31):
-    """A default army as the lobby can take it now: {"name", "units", "gold", "stand_ins"}.
-
-    `army` has "units" and, beside them, what each costs ("costs"). Its units
-    that are on offer are kept. One that is not is replaced by the nearest
-    thing that is, because the mod rotates what it offers by the PC's date
-    and hour (NTW3.Shuffle: a new draw about every three hours):
-
-    - A combat general. A list has many (Prussia 1806 has 161) and the lobby
-      offers four at a time, so the one a build was fielded with is almost
-      never there. One of those on offer now takes his place: of the same
-      kind of regiment if there is one, else any, nearest in price. Only
-      with none on offer does his regiment stand in without him.
-    - Any other unit (a big TOW list shows four of its corps at a time): the
-      unit of the same kind closest in price.
-
-    The order is kept, the general first, and the army never passes the
-    lobby's funds or the mod's caps: so many of a kind, so many combat
-    generals, and a commander counted against his own regiment.
-
-    A corps is priced by the lobby with a discount for each complete brigade
-    and division, which this side cannot work out. So a corps build is held
-    to what it cost its own player before the discount, the lobby decides
-    what fits (the hook tries a refused unit once more at the end), and
-    "gold" is None.
-    """
-    budget = min(GOLD_CAP, funds)
-    corps = "_ac_" in faction
-    if corps:
-        budget = max(budget, sum(army.get("costs") or []))
-    part = (faction.split("_") + [""] * 4)[3]
-    kind_cap = {"heavy": HEAVY_CAV_CAP, "foot": FOOT_ART_CAP + ("p" in part),
-                "horse": HORSE_ART_CAP + ("r" in part), "staff": 1}
-    # How many combat generals the lobby allows: nine less the number in the
-    # faction key's fourth part, one on any other faction (NTW3AC.CapGenerals).
-    digits = re.search(r"\d+$", part)
-    generals_cap = 9 - int(digits.group()) if digits and ("_tow_" in faction or corps) else 1
-    of_regiment, in_group = {}, {}
-    state = {"gold": 0, "generals": 0}
-
-    def room(key):
-        o = offers[key]
-        g = tag_group(key)
-        return (of_regiment.get(regiment(key), 0) < (o["cap"] or 99)
-                and in_group.get(g, 0) < kind_cap.get(g, 99)
-                and (not fighting(o) or state["generals"] < generals_cap)
-                and state["gold"] + o["cost"] <= budget)
-
-    def take(key, sign=1):
-        r = regiment(key)
-        of_regiment[r] = of_regiment.get(r, 0) + sign
-        g = tag_group(key)
-        in_group[g] = in_group.get(g, 0) + sign
-        state["generals"] += sign * fighting(offers[key])
-        state["gold"] += sign * offers[key]["cost"]
-
-    units = list(army.get("units") or [])[:limit or 31]
-    costs = list(army.get("costs") or [])
-    placed = [None] * len(units)
-    # First the units that are there, so a stand-in never takes their place.
-    for i, key in enumerate(units):
-        if key in offers and room(key):
-            take(key)
-            placed[i] = key
-    # The regiments still to be found a place: a general must not take one of them.
-    wanted = {regiment(k) for k, got in zip(units, placed) if got is None and regiment(k) == k}
-    stand_ins, stood = 0, []
-    for i, key in enumerate(units):
-        if placed[i] is not None:
-            continue
-        want = costs[i] if i < len(costs) else 0
-        group = tag_group(key)
-
-        def nearest(keys):
-            return min(keys, key=lambda k: (abs(offers[k]["cost"] - want), offers[k]["cost"], k),
-                       default=None)
-
-        pick = None
-        if regiment(key) != key:
-            on_offer = [k for k in offers if fighting(offers[k]) and room(k)
-                        and regiment(k) not in wanted]
-            pick = nearest([k for k in on_offer if tag_group(k) == group]) or nearest(on_offer)
-            if pick is None and regiment(key) in offers and room(regiment(key)):
-                pick = regiment(key)
-        if pick is None:
-            pick = nearest([k for k in offers if tag_group(k) == group and room(k)
-                            # A commander stands in only for a commander.
-                            and (group == "staff" or not fighting(offers[k]))])
-        if pick is not None:
-            take(pick)
-            placed[i] = pick
-            stand_ins += 1
-            if group != "staff" and not fighting(offers[pick]):
-                stood.append(i)
-    # What the stand-ins left unspent (a general on offer is often cheaper
-    # than the one wanted) goes back into them: the cheapest step up among
-    # the stand-in regiments, one at a time, never touching a unit the build
-    # really had, and never past what the build itself cost.
-    target = min(budget, sum(costs))
-    by_group = {}
-    for k, o in offers.items():
-        if not fighting(o) and tag_group(k) not in ("staff", ""):
-            by_group.setdefault(tag_group(k), []).append((o["cost"], k))
-    for pool in by_group.values():
-        pool.sort()
-    while stood:
-        best = None
-        for i in stood:
-            cur = placed[i]
-            take(cur, -1)
-            for cost, k in by_group.get(tag_group(cur), ()):
-                step = cost - offers[cur]["cost"]
-                if (step > 0 and (best is None or step < best[0])
-                        and state["gold"] + cost <= target and room(k)):
-                    best = (step, i, k)
-                    break
-                if best is not None and step >= best[0]:
-                    break
-            take(cur)
-        if best is None:
-            break
-        _step, i, k = best
-        take(placed[i], -1)
-        take(k)
-        placed[i] = k
-    return {"name": army.get("name") or "", "units": [k for k in placed if k],
-            "gold": None if corps else state["gold"], "stand_ins": stand_ins}
-
-
 def prebuilt(defaults, offers, faction, funds, limit=31, want=5):
     """The ready-made armies of a faction for the menu, at most `want`.
 
-    The faction's default builds, taken from battles between strong players
-    and fitted to what the lobby offers now; then, where there are fewer
-    than `want`, made-up builds under names not yet taken.
+    The faction's default builds, taken from battles between strong players,
+    exactly as they were fielded: before a load the hook has the lobby make
+    the draw that shows their cards. Then, where there are fewer than
+    `want`, made-up builds from the cards on screen under names not yet
+    taken; none when the lobby shows generals only, which is all it shows an
+    army with no general in it.
     """
     out, names = [], set()
     for d in defaults or []:
-        a = fit(d, offers, faction, funds, limit)
-        if len(a["units"]) >= 2 and a["name"].lower() not in names:
-            names.add(a["name"].lower())
-            out.append(a)
-    for b in suggest(offers, faction, funds, limit):
-        if len(out) >= want:
-            break
-        if b["name"].lower() not in names:
-            names.add(b["name"].lower())
-            # On a corps the lobby takes its discount off this sum.
-            out.append(dict(b, gold=None) if "_ac_" in faction else b)
+        units = [str(k) for k in d.get("units") or []][:limit or 31]
+        name = str(d.get("name") or "")
+        if len(units) >= 2 and name.lower() not in names:
+            names.add(name.lower())
+            gold = d.get("gold")
+            out.append({"name": name, "units": units,
+                        "gold": gold if isinstance(gold, int) and gold > 0 else None})
+    if any(o["class"] != "General" for o in offers.values()):
+        for b in suggest(offers, faction, funds, limit):
+            if len(out) >= want:
+                break
+            if b["name"].lower() not in names:
+                names.add(b["name"].lower())
+                # On a corps the lobby takes its discount off this sum.
+                out.append(dict(b, gold=None) if "_ac_" in faction else b)
     return out[:want]
 
 
@@ -522,12 +373,18 @@ def summary(doc, wanted):
     if doc["status"] == "failed":
         return "The lobby reported an error; nothing more was added"
     text = "Loaded %d of %d units, %s gold" % (added, wanted, format(doc["spent"], ","))
+    # Units with no card in the draw chosen: no draw of the lobby has them
+    # together with the rest (more than four corps, say), or the list changed.
     missing = sum(1 for _k, r in doc["results"] if r == "not on offer")
     refused = wanted - added - missing
     if missing:
-        text += ", %d not on offer today" % missing
+        text += ", %d not in the same draw" % missing
     if refused > 0:
         text += ", %d refused by the lobby" % refused
+    # The lobby's cards are now those of another date and hour.
+    when = clock_label(doc.get("clock"))
+    if when:
+        text += ", lobby draw of %s" % when
     return text
 
 

@@ -275,6 +275,17 @@ MISSING_FILE, WRONG_SIZE, WRONG_CONTENT, UNREADABLE = "missing", "size", "conten
 #: the time of the last launch. Never damage.
 LAUNCHER_WRITES = ("data/NTW3/Temp/",)
 
+#: Files that hold the player's own choices, good at any length and with any
+#: content. They must be there, no more. The NTW3 launcher keeps its options
+#: in prefs.ini (resolution, theme, the chat's switch and zoom) and writes it
+#: when one is changed: 92 bytes as the 9.6 patch installs it, with "theme =
+#: >>> Random theme", another length with a theme picked by name or the chat
+#: switched off. Found on 6 December 2026: a player was sent through a 300 MB
+#: repair of 9.6 at every start. The repair put the installer's file back,
+#: the player picked their options again, and the next start found the file
+#: "the wrong size".
+PLAYER_SETTINGS = ("data/NTW3/Launcher/prefs.ini",)
+
 #: Files the NTW3 launcher rewrites in place when it starts the game, at the
 #: same length and with a fixed date, and the form it leaves each in. Both
 #: forms are good: the installer's (in the install list) until the first
@@ -369,6 +380,8 @@ def verify(manifest, game, deep=True, progress=None, stop=None):
         except OSError:
             bad.append({"path": path, "step": e["step"], "why": MISSING_FILE,
                         "bytes": e["states"][0]["bytes"], "found": None})
+            continue
+        if path in PLAYER_SETTINGS:
             continue
         fits = [st for st in e["states"] if st["bytes"] == size]
         if not fits:
